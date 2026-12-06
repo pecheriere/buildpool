@@ -56,7 +56,7 @@ pub struct AwsConfig {
     pub command: PathBuf,
     pub profile: Option<String>,
     pub region: String,
-    /// MagicDNS domain of workers enrolled as buildpool-<instance-id>.
+    /// MagicDNS domain of workers enrolled as `buildpool-<instance-id>`.
     pub tailscale_dns_suffix: Option<String>,
     pub interruption_queue: Option<String>,
     #[serde(default)]

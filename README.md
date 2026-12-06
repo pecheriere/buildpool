@@ -98,10 +98,49 @@ Foreman's own check and worker routing currently uses a separate build-box execu
 
 ## Rust client
 
-Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps the AWS SDK, Dagger SDK, and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature. The client reaches only loopback HTTP unless the `tls` feature is on, which adds HTTPS through rustls; the CLI enables it.
+Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps engine dependencies such as the AWS SDK and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature. The client reaches only loopback HTTP unless the `tls` feature is on, which adds HTTPS through rustls; the CLI enables it.
 
 ## Development
 
 Build and test this workspace on the dedicated AWS test instance. Use the pinned Dagger v0.21.12 client and engine for the initial adapter. Run `cargo test --workspace --locked` and `cargo build --workspace --locked` there. The job command accepts any language or tool supported by the selected image.
 
 See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.md](AGENTS.md) for repository and verification instructions.
+
+### Continuous integration
+
+Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, and `cargo deny`. None of these need Docker, a Dagger engine or an AWS account. Checks that use a real engine or real AWS capacity are run by hand on a dedicated worker.
+
+### Dependency age
+
+Every crate version in `Cargo.lock` must have been published on crates.io at least 7 days before a pull request adds it. [`.github/scripts/crate_age.py`](.github/scripts/crate_age.py) compares `Cargo.lock` with the base branch's and fails on a newer version. The only exception is the oldest release that fixes a security advisory, listed with the advisory ID in [`.github/crate-age-allow.toml`](.github/crate-age-allow.toml).
+
+## Security
+
+Report vulnerabilities privately through [GitHub security advisories](https://github.com/pecheriere/buildpool/security/advisories/new). See [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+## Stable CLI releases
+
+A release ships the `buildpool` executable for Apple Silicon macOS and for x86-64
+and arm64 Linux. The same executable runs the controller with `buildpool serve`.
+
+Set the workspace version in `Cargo.toml` and update `Cargo.lock` in a PR. Once it
+merges, an agent on the maintainer's Mac can run `scripts/cut-release X.Y.Z` from
+a clean checkout at the tip of `origin/main`. The script uses the configured SSH
+signing key and GitHub credentials to sign and push the matching tag. A manual
+run of the Release Buildpool workflow on `main` exercises the build matrix without
+publishing.
+
+GitHub builds and smoke-tests every archive, attests the files and SHA-256
+manifest, and publishes the signed tag as a release. The Homebrew tap checks
+published releases on its hourly schedule and runs install tests before merging
+the formula update. Check the release workflow and the tap's
+[`bump` workflow](https://github.com/pecheriere/homebrew-tap/actions/workflows/bump.yml)
+before reporting the release as available via Brew. The tap can also run its
+bump immediately through the Actions UI or GitHub CLI.
+
+After the tap update merges, install with `brew install pecheriere/tap/buildpool`
+or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
