@@ -1,19 +1,15 @@
 use crate::{ContainerSource, Job, JobResult, Output, Timing, Worker, queue::milliseconds};
-use anyhow::{Context, Result, ensure};
-use dagger_sdk::{
-    Config,
-    core::{
-        connect_params::ConnectParams,
-        graphql_client::{DefaultGraphQLClient, GraphQLClient},
-    },
-};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    num::NonZeroU16,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -49,8 +45,88 @@ fn private_files(root: &Path, internal_paths: &[PathBuf]) -> Result<Vec<String>>
 }
 
 pub(crate) struct Session {
-    client: DefaultGraphQLClient,
+    client: SessionClient,
     process: Child,
+}
+
+#[derive(serde::Deserialize)]
+struct ConnectParams {
+    port: NonZeroU16,
+    session_token: String,
+}
+
+struct SessionClient {
+    http: reqwest::Client,
+    endpoint: String,
+    authorization: HeaderValue,
+}
+
+#[derive(serde::Deserialize)]
+struct QueryResponse {
+    data: Option<Value>,
+    errors: Option<Vec<QueryError>>,
+}
+
+#[derive(serde::Deserialize)]
+struct QueryError {
+    message: String,
+}
+
+impl SessionClient {
+    fn new(connection: &ConnectParams) -> Result<Self> {
+        ensure!(
+            !connection.session_token.is_empty(),
+            "Dagger returned an empty session token"
+        );
+        // The `dagger session` protocol uses the session token as the Basic
+        // username, with an empty password and URL-safe Base64 encoding.
+        let token = URL_SAFE.encode(format!("{}:", connection.session_token));
+        let mut authorization = HeaderValue::from_str(&format!("Basic {token}"))?;
+        authorization.set_sensitive(true);
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("creating Dagger session client")?;
+        Ok(Self {
+            http,
+            endpoint: format!("http://127.0.0.1:{}/query", connection.port),
+            authorization,
+        })
+    }
+
+    async fn query<T: DeserializeOwned>(&self, query: &str, key: &str) -> Result<T> {
+        let response = self
+            .http
+            .post(&self.endpoint)
+            .header(AUTHORIZATION, self.authorization.clone())
+            .json(&json!({"query": query, "variables": null}))
+            .send()
+            .await
+            .context("sending Dagger query")?;
+        let status = response.status();
+        ensure!(
+            !status.is_redirection(),
+            "Dagger returned an unexpected redirect ({status})"
+        );
+        let response: QueryResponse = response
+            .json()
+            .await
+            .with_context(|| format!("reading Dagger response ({status})"))?;
+        if let Some(errors) = response.errors {
+            if let Some(error) = errors.first() {
+                bail!("Dagger query failed: {}", error.message);
+            }
+            bail!("Dagger query returned an empty errors list ({status})");
+        }
+        ensure!(status.is_success(), "Dagger query failed ({status})");
+        let data = response.data.context("Dagger returned no data")?;
+        let value = data
+            .pointer(key)
+            .with_context(|| format!("Dagger returned no data at {key}"))?;
+        Ok(serde_json::from_value(value.clone())?)
+    }
 }
 
 impl Session {
@@ -105,7 +181,7 @@ impl Session {
         // Dagger writes the connection parameters once and keeps the session
         // alive until stdin closes. Retain its stdout pipe for that lifetime.
         process.stdout = Some(stdout.into_inner());
-        let client = DefaultGraphQLClient::new(&connection, &Config::default());
+        let client = SessionClient::new(&connection)?;
 
         let session = Self { client, process };
         let actual: String = session
@@ -120,15 +196,7 @@ impl Session {
     }
 
     async fn query<T: DeserializeOwned>(&self, query: &str, key: &str) -> Result<T> {
-        let payload = self
-            .client
-            .query(query)
-            .await?
-            .context("Dagger returned no data")?;
-        let value = payload
-            .pointer(key)
-            .with_context(|| format!("Dagger returned no data at {key}"))?;
-        Ok(serde_json::from_value(value.clone())?)
+        self.client.query(query, key).await
     }
 
     pub(crate) async fn execute(
@@ -369,4 +437,57 @@ pub(crate) fn validate_paths(job: &Job) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, response::IntoResponse, routing::post};
+    use reqwest::{
+        StatusCode,
+        header::{HeaderMap, LOCATION},
+    };
+
+    #[tokio::test]
+    async fn session_http_matches_dagger_wire_format_and_keeps_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+        let app = Router::new().route(
+            "/query",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers[AUTHORIZATION], "Basic dGVzdC10b2tlbjo=");
+                assert_eq!(body.get("variables"), Some(&Value::Null));
+                match body["query"].as_str().unwrap() {
+                    "{ result }" => Json(json!({"data": {"result": "ok"}})).into_response(),
+                    "{ failed }" => Json(json!({"data": {"failed": null}, "errors": [
+                        {"message": "engine error"}
+                    ]}))
+                    .into_response(),
+                    "{ redirect }" => {
+                        (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, "/other")]).into_response()
+                    }
+                    _ => panic!("unexpected query"),
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = SessionClient::new(&ConnectParams {
+            port,
+            session_token: "test-token".into(),
+        })
+        .unwrap();
+        let result: String = client.query("{ result }", "/result").await.unwrap();
+        assert_eq!(result, "ok");
+        let graphql = client
+            .query::<Value>("{ failed }", "/failed")
+            .await
+            .unwrap_err();
+        assert_eq!(graphql.to_string(), "Dagger query failed: engine error");
+        let redirect = client
+            .query::<Value>("{ redirect }", "/redirect")
+            .await
+            .unwrap_err();
+        assert!(redirect.to_string().contains("unexpected redirect"));
+        server.abort();
+    }
 }
