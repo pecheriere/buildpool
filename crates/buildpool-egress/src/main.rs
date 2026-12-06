@@ -57,7 +57,8 @@ async fn main() -> Result<()> {
                 TcpConnector,
                 Limits::default(),
                 unix_now,
-            );
+            )
+            .context("compute the public key fingerprint")?;
             match Arc::new(proxy).serve(listener).await {}
         }
         Command::Token { key, hosts, ttl } => {

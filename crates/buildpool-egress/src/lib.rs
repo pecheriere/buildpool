@@ -265,18 +265,15 @@ pub fn verify(token: &str, key: &VerifyingKey, now: u64) -> Result<Claims, Token
 /// The lowercase hex SHA-256 of the public key's SPKI DER: what `GET /attest` answers.
 /// `openssl pkey -pubin -in pub.pem -outform DER | sha256sum` reproduces it from the PEM.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Never in practice: an Ed25519 public key always encodes to DER.
-#[must_use]
-pub fn fingerprint(key: &VerifyingKey) -> String {
-    let der = key
-        .to_public_key_der()
-        .expect("an Ed25519 public key encodes to DER");
-    Sha256::digest(der.as_bytes())
+/// The SPKI error when the key does not encode to DER, which an Ed25519 public key always does.
+pub fn fingerprint(key: &VerifyingKey) -> Result<String, ed25519_dalek::pkcs8::spki::Error> {
+    let der = key.to_public_key_der()?;
+    Ok(Sha256::digest(der.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect()
+        .collect())
 }
 
 /// The time since the Unix epoch, or `None` when the clock reads before it. Callers fail closed:
