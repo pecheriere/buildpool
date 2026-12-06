@@ -121,11 +121,11 @@ impl Pool {
         job.network.validate()?;
         ensure!(
             matches!(job.container, ContainerSource::DockerContext(_))
-                || job.network.build == Network::None,
+                || job.network.build == Network::None {},
             "a job with an image has no build step, so its build network must be none"
         );
         ensure!(
-            job.network.run == Network::None && job.network.build == Network::None,
+            job.network.run == Network::None {} && job.network.build == Network::None {},
             "this Buildpool cannot give jobs network yet: it has no egress signing key"
         );
         ensure!(
@@ -544,14 +544,14 @@ slots = 1"#;
     #[test]
     fn an_allow_job_is_refused_without_egress() {
         assert_eq!(
-            refusal(allow(), Network::None),
+            refusal(allow(), Network::None {}),
             "this Buildpool cannot give jobs network yet: it has no egress signing key"
         );
     }
 
     #[test]
     fn a_build_allow_with_an_image_source_is_refused() {
-        let message = refusal(Network::None, allow());
+        let message = refusal(Network::None {}, allow());
         assert!(message.contains("has no build step"), "{message}");
     }
 }

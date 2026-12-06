@@ -394,8 +394,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 output,
                 fresh,
                 network: Networks {
-                    run: Network::None,
-                    build: Network::None,
+                    run: Network::None {},
+                    build: Network::None {},
                 },
             };
             let options = RunOptions {

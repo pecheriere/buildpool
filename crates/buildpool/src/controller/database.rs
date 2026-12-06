@@ -591,8 +591,8 @@ slots = 1"#;
                 output: None,
                 fresh: false,
                 network: Networks {
-                    run: Network::None,
-                    build: Network::None,
+                    run: Network::None {},
+                    build: Network::None {},
                 },
             },
             options: Default::default(),
@@ -631,8 +631,8 @@ slots = 1"#;
                 output: None,
                 fresh: false,
                 network: Networks {
-                    run: Network::None,
-                    build: Network::None,
+                    run: Network::None {},
+                    build: Network::None {},
                 },
             },
             options: Default::default(),
@@ -682,8 +682,8 @@ slots = 1"#;
                 output: None,
                 fresh: false,
                 network: Networks {
-                    run: Network::None,
-                    build: Network::None,
+                    run: Network::None {},
+                    build: Network::None {},
                 },
             },
             options: Default::default(),
