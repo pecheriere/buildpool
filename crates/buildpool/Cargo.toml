@@ -12,6 +12,7 @@ readme = "../../README.md"
 default = ["engine"]
 # HTTPS for the controller client. The engine does not need it: the AWS SDK brings its own TLS.
 tls = ["reqwest/rustls-tls"]
+egress-token = ["dep:base64", "dep:ed25519-dalek", "dep:sha2"]
 engine = [
     "dep:aws-config",
     "dep:aws-sdk-autoscaling",
@@ -39,6 +40,7 @@ aws-sdk-ec2 = { version = "1", default-features = false, features = ["default-ht
 aws-sdk-sqs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 axum = { version = "0.8", optional = true }
 base64 = { workspace = true, optional = true }
+ed25519-dalek = { workspace = true, optional = true }
 futures = { version = "0.3", optional = true }
 libc = { version = "0.2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
