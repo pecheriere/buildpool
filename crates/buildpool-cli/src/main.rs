@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use buildpool::{
-    Config, ContainerSource, Job, JobResult, Output, Pool, Provider, RunOptions,
+    Config, ContainerSource, Job, JobResult, Network, Networks, Output, Pool, Provider, RunOptions,
     controller::{self, Client, ControllerConfig, ServeOptions, Submission},
 };
 use clap::{Parser, Subcommand, ValueEnum};
@@ -393,6 +393,10 @@ async fn run(cli: Cli) -> Result<u8> {
                 caches: cache_mounts(cache)?,
                 output,
                 fresh,
+                network: Networks {
+                    run: Network::None,
+                    build: Network::None,
+                },
             };
             let options = RunOptions {
                 platform,
