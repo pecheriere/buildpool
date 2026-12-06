@@ -50,9 +50,9 @@ table inet buildpool {
     iifname "dagger0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } ip daddr != 10.87.0.0/16 counter reject with icmpx admin-prohibited
     ct state established,related accept
     iifname "dagger0" oifname != "dagger0" accept
-    # If br_netfilter is loaded, bridged job-to-job frames reach this chain; keep
-    # them working in phase 1 (N2 replaces this). Without it the rule only
-    # matches hairpinned traffic, which the bridge already passes.
+    # If br_netfilter is loaded, allow bridged job-to-job frames in this chain
+    # until full job isolation is enabled. Otherwise this rule matches only
+    # hairpinned traffic, which the bridge already passes.
     iifname "dagger0" oifname "dagger0" accept
   }
 

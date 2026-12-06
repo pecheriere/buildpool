@@ -1,14 +1,14 @@
-# Job network isolation (foreman items fm-oj7pc.11 and fm-oj7pc.2)
+# Job network isolation
 
 In plain words:
 
 1. Today a Buildpool job can reach anything the worker can reach. Its container sits on the Dagger engine's bridge, and the engine listens for API calls on every address inside its own network namespace, so a job can probably reach the engine's API at the bridge gateway. Whoever reaches that API controls a privileged engine, which means root on the worker and the worker's AWS role. A job can also reach the EC2 metadata address, the internet, and anything the worker can route to.
-2. The first worker change (N0) closes the engine API, the worker's own services, the metadata address and the tailnet. It is a worker bootstrap script in this repository, and it changes nothing in the Rust code. foreman's phase 1 waits on it. Jobs keep their internet access after N0, because foreman's phase 1 checks need crates.io.
+2. The first worker change (N0) closes access to the engine API, worker services, the metadata address and the tailnet through a worker bootstrap script. Jobs keep internet access for dependency downloads until the allowlist is ready.
 3. Then, step by step, every job gets no network by default and reaches only the hosts it lists, through an allowlisting proxy on the worker. The controller signs a short-lived token for each job's host list, and the proxy checks it. A worker that does not prove it enforces this before each job does not get the job.
-4. foreman's checks need two hosts, `index.crates.io` and `static.crates.io`, to download crates into each worktree's fresh cargo cache. So "no network for every job" alone would break them. The required network field (N1) and the deny-all switch (N2) land in the repository first, with the allowlist (E1 to E6), but none of them reaches phase 1's controller or workers: they deploy together, in one switch, with a foreman that sends a host list. Until then foreman's checks keep running as phase 1 runs them.
-5. It is 9 pull requests. J fixes two controller bugs and deploys to phase 1's controller now. N0 is reviewed W-tier style (one Opus review of its exact head) and merges on that review and CI; its run on the EC2 test worker is recorded on foreman item fm-oj7pc.11 before foreman's phase 1 release. Two calls are the owner's: the AWS operator access used for EC2 checks, and how the proxy binary reaches the workers (recommended: a release asset from a signed tag).
+4. Jobs with cold caches may need network access. For example, Cargo needs `index.crates.io` and `static.crates.io` to fetch public crates. Deploy the required network field (N1), deny-all enforcement (N2), and the allowlist (E1 to E6) together, after callers are ready to supply their host lists.
+5. J fixes two controller bugs and can deploy independently. Review N0 and verify its behavior on the EC2 test worker before rolling it out. The remaining operator choices are AWS access for EC2 checks and distribution of the worker proxy.
 
-Tags: **[call]** = this planner's choice, **[guess]** = an assumption not checked. Untagged = checked in the code at `741c901` (U1's head, [#2](https://github.com/pecheriere/buildpool/pull/2)), in Dagger v0.21.12's source by the plan's first review, or a ruling of the foreman controller (2026-12-06). File and line references are at `741c901`; `job.rs`, `dagger.rs`, `engine.rs`, `server.rs`, `database.rs` and `config.rs` are the same at `public-baseline` (`bc2c0da`).
+**[call]** marks a design choice and **[guess]** marks an assumption to verify. File and line references use Buildpool commit `741c901`. The engine design assumes Dagger v0.21.12.
 
 ## What is there today
 
@@ -19,27 +19,23 @@ Tags: **[call]** = this planner's choice, **[guess]** = an assumption not checke
 - The API refuses bad submissions with JSON `{"error": …}` (`server.rs:157-177`), except a body that does not deserialize: axum's `Json` extractor answers that itself (`submit`, `server.rs:229-238`; `put_config`, `server.rs:291-294`), and the client then shows only `controller request failed` (`client.rs:65-75`).
 - A stored job that no longer deserializes stops the scheduler: `claim()` parses the stored spec and request with `?` (`database.rs:347-348`) and `schedule` returns the error (`server.rs:406`).
 
-## Does foreman's phase 1 need network inside a job?
+## Network access for dependencies
 
-Yes, two hosts, and nothing else.
+- A Rust job using `cargo … --locked` can require `index.crates.io` and `static.crates.io` when its cache is empty. Buildpool scopes writable caches to the source path (`dagger.rs:201-203`), so a newly created worktree can start with an empty `CARGO_HOME`. A cache filled on the submitting machine is separate from the worker's cache.
+- A Dockerfile can require more hosts during image construction, such as an OS package archive or a toolchain download host. Keep those hosts on the build allowlist so commands executed from the resulting image use only the run allowlist.
 
-- Each check is `cargo … --locked` (foreman's `foreman.toml` `checks`), not `--offline`. Its `CARGO_HOME` is a Buildpool cache volume (`/bench-cache/cargo-home` in the pilot launcher), and the cache key includes the source path (`dagger.rs:201-203`). Every foreman run uses a new worktree path, so the first check of every run starts with an empty cargo home and downloads every crate the lockfile names. foreman's own `cargo fetch` fills foreman's cargo home on the Mac, which the job never sees.
-- foreman already runs these checks on the Mac under srt with network only to its `[permissions] network` default: `index.crates.io`, `static.crates.io`, `crates.io`, `static.rust-lang.org`. So the test suite needs no other host. Cargo's sparse index names `static.crates.io` as its download host (`https://index.crates.io/config.json`, checked 2026-12-06).
-- The image build (foreman's Docker context, phase 1 PR F) needs many hosts at `dockerBuild` time: the Ubuntu archive, `apt.postgresql.org`, `static.rust-lang.org`, GitHub release downloads, `nodejs.org`, PyPI and npm **[guess, from F's planned Dockerfile]**. The build is cached and reruns only when the context changes.
-- Phase 2 agent commands need the same crates.io hosts, and the runner's crate additions need the index.
-
-So deny-all for every job breaks every foreman check on a cold cache: cargo fails, the job ends with an exit code, and phase 1 counts that as a failed check, not as a fallback. That is why the network policy is a required field (N1) and why deny-all deploys only with the allowlist.
+Without network access, a cold-cache dependency fetch can fail as a command exit. Require the network policy at submission (N1) and deploy deny-all enforcement with the allowlist.
 
 ## Each part against the simpler default (deny-all for every job)
 
 | Part | What breaks or is lost without it | Verdict |
 |---|---|---|
 | Firewall on the worker (nftables, outside the job) | Nothing is enforced at all. It *is* the deny-all. | Keep. N0 takes the urgent half (engine API, host services, metadata, tailnet), N2 the rest. |
-| Allowlisting proxy (`buildpool-egress`) | No job reaches any host. foreman's checks on a cold cargo cache fail (above), its Docker context cannot build, and phase 2 cannot move agent commands. The alternatives are worse: an IP allowlist in nftables opens whole CDNs (crates.io and GitHub sit behind shared CDN addresses, which rotate), and a shared writable crate cache breaks the cache trust boundary (`DESIGN.md:58`). A trusted read-only crate seed would cover most runs but not a lockfile change; it can come later. | Keep, after deny-all. |
+| Allowlisting proxy (`buildpool-egress`) | Jobs cannot fetch dependencies on a cold cache or install packages in a Docker build. An IP allowlist in nftables opens whole CDNs because services share addresses that can change. A shared writable crate cache breaks the cache trust boundary (`DESIGN.md:58`). A trusted read-only seed can help common workloads and still needs a way to fetch new dependencies. | Roll out with deny-all. |
 | Signed per-job tokens | The proxy cannot tell jobs apart: they all come from `dagger0`, and Buildpool never learns their addresses. Without a credential every job, including a `None` job, gets the proxy's whole list, so `None` would be false. A per-job secret pushed to the worker needs a worker agent (rejected: no Buildpool code runs there). An Ed25519 signature needs only the public key on the worker, so the worker holds no secret. | Keep. HMAC would put a signing secret on every worker. |
 | Per-session probe | The controller cannot know that a worker enforces anything: the firewall lives in the bootstrap, outside Buildpool's code. A worker started from an older bootstrap, a flushed ruleset, a hand-started engine or a Mac engine would run a `None` job with open network, silently. Checking once at readiness would miss changes during the worker's life. Cost: one cached-image exec per job **[guess: under 1 s]**, measured in the attempt timings. | Keep, per session. |
-| Required `Job.network` | A default must exist. Default `None`: a client that predates it (foreman phase 1) gets deny-all, its checks fail with exit codes and count as real failures. Default open: isolation is opt-in, which defeats it. Required: an old client gets a 400 with the reason (J) and foreman falls back to the Mac, logged. | Keep. N1. |
-| Build-step network | Without it, `RUN` steps of a `dockerBuild` have no network, and foreman's Docker context (phase 1 PR F) cannot install anything. The alternatives: an operator-wide build list (any job's Dockerfile could reach it, even a `None` job), the job's own run list (the design report's pick; every check would then reach GitHub and PyPI too, an easy exfiltration path), or prebuilt images pulled by digest (the engine pulls in the host namespace, outside the firewall; needs a registry and changes phase 1's Docker-context-only decision). | Keep, as its own list next to the run list **[call]**. Fallback if the build cache test fails: prebuilt images (question Q4). |
+| Required `Job.network` | A default of `None` could cause existing workloads to fail without a clear configuration error. An open default makes isolation opt-in. A required policy gives older clients a 400 response with the reason (J) before starting a job. | Keep. N1. |
+| Build-step network | Without it, `RUN` steps of a `dockerBuild` cannot fetch packages. An operator-wide list would grant access to every Dockerfile, including jobs with policy `None`. Sharing a job's build and run lists would grant commands access to hosts they do not need. Pulling prebuilt images by digest needs a registry and uses the engine's host network. | Keep a separate build list **[call]**. If the build cache test fails, consider prebuilt images (Q4). |
 | Fuzz targets for the proxy (was E2) | Nothing that this plan writes parses bytes by hand: `httparse`, rustls' `Acceptor`, `base64` and `serde_json` do, and each is fuzzed upstream. A `fuzz/` crate needs its own `Cargo.lock`, which the crate-age and cargo-deny checks do not read, so it would bring in unvetted crates. | Cut. If a later change adds a hand-written parser, it adds a fuzz target and extends both checks to the fuzz lockfile in the same PR. |
 
 ## Decisions this plan makes
@@ -78,10 +74,9 @@ So deny-all for every job breaks every foreman check on a cold cache: cargo fail
 - At most 6 files per PR, `Cargo.lock` included. Files stay at 800 code lines or fewer; the counts below are code lines at `741c901` with an estimate after the change. No PR needs a split.
 - No staging: every type, function, field and variant lands in the PR whose non-test path uses it, and each PR names that live caller. Tests run in under 1 s, use no network (loopback listeners, a fake resolver and a fake connector only) and never sleep.
 - Rust builds and tests run on the EC2 test worker that `AGENTS.local.md` names, never on the Mac, and in CI. Before the push: `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, `cargo clippy --locked -p buildpool --no-default-features --all-targets -- -D warnings`, `cargo test --locked --workspace --all-features`, `cargo test --locked -p buildpool --no-default-features`. CI also runs docs, cargo-deny and crate age.
-- New crates (`ed25519-dalek`, `httparse`, `base64`) must be at least 7 days old and pass `deny.toml`; a failure stops the PR, it never adds an exception. No second lockfile (no fuzz crate): every crate is in the root `Cargo.lock` that those checks read. `ed25519-dalek` and its curve crates stay behind the `engine` feature, so a client-only build (foreman, `default-features = false`) pulls none of them: `cargo tree -p buildpool --no-default-features -e normal | rg -c 'dalek|ed25519'` prints `0`.
+- New crates (`ed25519-dalek`, `httparse`, `base64`) must be at least 7 days old and pass `deny.toml`. Keep all crates in the root `Cargo.lock` covered by those checks. Keep `ed25519-dalek` and its curve crates behind the `engine` feature. Check that a client-only build excludes them with `cargo tree -p buildpool --no-default-features -e normal`.
 - Shell scripts pass `shellcheck` (CI from N0). A workflow change passes `uvx zizmor .` with no findings and is pushed with `workflows:write`.
 - `AGENTS.local.md` is never committed, and nothing in the repository names the test worker, an instance, an account or a profile.
-- Workers that need GitHub facts use the warden token form; nothing uses the owner's `gh` login.
 
 ## PR table
 
@@ -89,25 +84,25 @@ Listed in merge order.
 
 | # | Title (≤60) | Files | Depends on | Review | Deploys to |
 |---|---|---|---|---|---|
-| J | Return JSON reasons and survive bad stored specs | 2 | none | normal | phase 1's controller (its commit is R, see Rollout) |
-| N0 | Keep jobs off the engine API and instance metadata | 4 | none | **W tier: one Opus exact-head review** | test worker now; every worker and launch template before foreman's phase 1 release |
+| J | Return JSON reasons and survive bad stored specs | 2 | none | normal | controller, independently |
+| N0 | Keep jobs off the engine API and instance metadata | 4 | none | worker isolation review | test worker, then all workers and launch templates |
 | N1 | Require a network policy on every job | 5 | J | normal | controller, at the switch only |
 | E1 | Add the egress proxy | 6 | none | normal | none (binary) |
 | E3 | Release the egress proxy as a signed asset | 2 | E1, owner call Q1 | normal, zizmor | none |
-| E4 | Run the egress proxy on workers | 3 | N0, E3 | **W tier: one Opus exact-head review** | workers, at the switch only |
+| E4 | Run the egress proxy on workers | 3 | N0, E3 | worker isolation review | workers, at the switch only |
 | N2 | Refuse workers that do not isolate jobs | 5 | N1, E4 | normal | controller and workers, at the switch only |
 | E5 | Sign per-job egress tokens in the controller | 5 | E1, N2 | normal | controller, at the switch only |
 | E6 | Let jobs and the CLI list the hosts they may reach | 4 | E5 | normal | controller, at the switch only |
 
-Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 1 runs) and N0. Phase 2 waits on N1 to E6, deployed in the switch (Rollout step 4).
+Deploy J and N0 before the coordinated rollout of the required network policy and allowlist.
 
 ---
 
 ## Per-PR detail
 
-### J: Return JSON reasons and survive bad stored specs (fm-oj7pc.2)
+### J: Return JSON reasons and survive bad stored specs
 
-**Goal:** a body that does not deserialize gets a 400 with serde's reason, and a stored job that no longer parses fails on its own instead of stopping the scheduler. Both are bugs today, so J deploys to phase 1's controller; N1's refusal of old clients then reads "missing field `network`" without another controller change.
+**Goal:** a body that does not deserialize gets a 400 with serde's reason. A stored job that no longer parses fails and the scheduler continues. Deploy J independently so N1 can report "missing field `network`" to older clients.
 **Live caller:** `submit` and `put_config` (`server.rs:229-238`, `:291-294`), and `schedule` (`server.rs:401-406`) through `claim`.
 
 **Files:**
@@ -117,9 +112,9 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
 **Tests:** `a_malformed_submission_gets_a_json_400_with_the_reason` (router test, no engine; a body without `argv` gets 400 naming `argv`), `a_malformed_config_gets_a_json_400_with_the_reason`, `a_stored_job_that_no_longer_parses_fails_and_the_scheduler_goes_on` (SQLite in a temp dir; one row's spec rewritten by SQL, the next job is claimed).
 **Verify:** CI green; the per-PR set on the test worker. No EC2 run: nothing on the worker changes.
 
-### N0: Keep jobs off the engine API and instance metadata (fm-oj7pc.11, P0)
+### N0: Keep jobs off the engine API and instance metadata
 
-**Goal:** from inside a job, the engine API, the worker's own services, the instance metadata address and the tailnet are unreachable. Internet access stays, because foreman's phase 1 checks need crates.io. No Rust change.
+**Goal:** the worker bootstrap blocks jobs from reaching the engine API, worker services, instance metadata and the tailnet. Internet access remains available for dependency downloads.
 **Live caller:** the bootstrap is the worker's user data, and is applied to the test worker over SSM.
 
 **Files:**
@@ -128,7 +123,7 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
   - Before the nftables file loads: `useradd` of the `buildpool-egress` system user if missing (E4's `skuid` rule needs it when the table loads, so the user is created here, in step 1, from N0 on).
   - `/etc/buildpool/buildpool.nft`, starting with `destroy table inet buildpool` so a reload replaces it:
     - `chain input { type filter hook input priority filter - 10; iifname "dagger0" ct state established,related accept; iifname "dagger0" meta l4proto { tcp, udp } th dport 53 accept; iifname "dagger0" counter reject with icmpx admin-prohibited }`. DNS stays for now, as jobs still have internet; N2 removes it.
-    - `chain forward { type filter hook forward priority filter - 10; policy drop; <rejects>; ct state established,related accept; iifname "dagger0" oifname != "dagger0" accept }`. The rejects come first, in this order, each ending `counter reject with icmpx admin-prohibited`: `iifname "dagger0" ip daddr 169.254.169.254`; `iifname "dagger0" ip6 daddr fd00:ec2::254`; `iifname "dagger0" ip daddr 100.64.0.0/10`; `iifname "dagger0" oifname "tailscale0"`; `iifname "dagger0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } ip daddr != 10.87.0.0/16`. With Docker's iptables off, no `FORWARD` drop exists, so a default-accept chain would leave the VPC open to jobs: the private-range reject keeps a job off the rest of the VPC, and `policy drop` with the explicit accepts keeps every other path closed. If `br_netfilter` is loaded (acceptance step 2 records it), the forward chain also gets `iifname "dagger0" oifname "dagger0" accept`, which keeps job-to-job traffic working in phase 1; N2's final reject and bridge rule supersede it.
+    - `chain forward { type filter hook forward priority filter - 10; policy drop; <rejects>; ct state established,related accept; iifname "dagger0" oifname != "dagger0" accept }`. The rejects come first, in this order, each ending `counter reject with icmpx admin-prohibited`: `iifname "dagger0" ip daddr 169.254.169.254`; `iifname "dagger0" ip6 daddr fd00:ec2::254`; `iifname "dagger0" ip daddr 100.64.0.0/10`; `iifname "dagger0" oifname "tailscale0"`; `iifname "dagger0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } ip daddr != 10.87.0.0/16`. With Docker's iptables off, no `FORWARD` drop exists, so a default-accept chain would leave the VPC open to jobs: the private-range reject keeps a job off the rest of the VPC, and `policy drop` with the explicit accepts keeps every other path closed. If `br_netfilter` is loaded (acceptance step 2 records it), the forward chain also gets `iifname "dagger0" oifname "dagger0" accept` to preserve job-to-job traffic until N2's final reject and bridge rule take effect.
     - `chain loopback { type filter hook prerouting priority raw; iifname != "lo" ip daddr 127.0.0.0/8 counter drop }`.
   - `buildpool-firewall.service` (oneshot, `RemainAfterExit=yes`, `ExecStart=/usr/sbin/nft -f /etc/buildpool/buildpool.nft`, `Before=docker.service`) and `docker.service.d/buildpool.conf` with `Requires=` and `After=` on it.
   - `/etc/docker/daemon.json`, `/etc/systemd/resolved.conf.d/buildpool.conf` (`DNSStubListener=no`) with the `/etc/resolv.conf` link, and `/etc/sysctl.d/90-buildpool.conf` (`net.ipv4.ip_forward=1`), as in Decisions.
@@ -138,7 +133,7 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
 - Modify `DESIGN.md`: a "Job isolation on workers" paragraph under Worker providers: the engine API and the worker's services are never reachable from a job; metadata needs `HttpTokens=required` and hop limit 1 and is also rejected; engine-side fetches (image pulls, `ADD <url>`) run in the host namespace and can reach the worker's loopback, the VPC, the tailnet and a metadata `GET` (Decisions); full deny-all and the allowlist follow (this plan).
 
 **Tests:** no Rust tests. `shellcheck` in CI.
-**Merge:** on its W-tier review and CI. The EC2 acceptance below is not a merge condition: its evidence goes on foreman item fm-oj7pc.11 before foreman's phase 1 release, and N0's PR body says it is pending.
+**Merge:** after review and CI. Record the EC2 acceptance results before rolling N0 out to other workers.
 
 **Acceptance on the test worker:**
 1. Before applying N0, from a job (`buildpool run --image curlimages/curl@sha256:<digest> -- sh -c '…'`): record whether `<gateway>:1234` (gateway from `ip route`) accepts a connection. This settles the design report's **[guess]**.
@@ -149,15 +144,13 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
    - another instance's private IP in the VPC (a peer, or the test worker's own subnet gateway) on `:22`: "No route to host", from the private-range reject;
    - if the worker runs Tailscale, its tailnet IP on `:1234` and one tailnet peer;
    - `curl -sS -m3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token`. That records "rejected by nftables", not "lost to the hop limit".
-4. From a job, `nslookup index.crates.io` answers and `curl -sS -m10 https://index.crates.io/config.json` succeeds: phase 1 still works.
+4. From a job, confirm that `nslookup index.crates.io` answers and `curl -sS -m10 https://index.crates.io/config.json` succeeds.
 5. The controller still runs a normal job through the SSM transport.
 6. After `systemctl restart docker` and after a second reboot, steps 2 to 4 still hold.
 7. A reapply of a copy of the script with a broken nftables line leaves no `dagger-engine` running and the previous table loaded; a reapply of the real script with one harmless added rule (for example, a named counter) brings the engine back, and `nft list table inet buildpool` shows it, which proves the restart reloaded the file.
 8. Stop the test worker with its EBS cache intact.
 
-**Note:** this is the fix the phase 1 release waits on. foreman's release precondition 6 (the metadata probe) stays; question Q6 lists what to add there.
-
-### N1: Require a network policy on every job (fm-oj7pc.2)
+### N1: Require a network policy on every job
 
 **Goal:** every submission says what network its job needs, and a client that does not say gets a readable refusal (J's 400) instead of a guess.
 **Live caller:** `prepare` (`engine.rs:97-131`) through `submit`, and the CLI's `run` (`main.rs:383`).
@@ -174,7 +167,7 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
 **Tests:** `a_job_without_network_is_refused` (serde; the error names `network`), `network_none_and_allow_round_trip`, `a_host_with_a_wildcard_port_ip_or_uppercase_is_refused`, `more_than_32_hosts_are_refused`, `hosts_over_2_kib_in_total_are_refused`, `an_allow_job_is_refused_without_egress`, `a_build_allow_with_an_image_source_is_refused`.
 **Verify:** CI green; the per-PR set on the test worker. No EC2 run: nothing on the worker changes.
 
-### E1: Add the egress proxy (fm-oj7pc.2)
+### E1: Add the egress proxy
 
 **Goal:** a small proxy binary that lets a job reach exactly the hosts its token lists, and the one token signer.
 **Live caller:** `buildpool-egress serve` and `buildpool-egress token` (`main.rs`).
@@ -201,7 +194,7 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
 
 **Owner steps:** turn on immutable releases for the repository; cut the first tag.
 
-### E4: Run the egress proxy on workers (fm-oj7pc.2)
+### E4: Run the egress proxy on workers
 
 **Goal:** every worker runs the proxy on the gateway, reachable from jobs only on port 3128, and itself unable to open connections to private or metadata addresses except DNS to its resolver. E4 merges before N2, so that N2's bootstrap is the single switch: on an N0 worker the proxy sits idle while jobs still reach the internet directly.
 **Live caller:** the bootstrap.
@@ -214,7 +207,7 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
 
 **Acceptance on the test worker (N0 rules plus E4):** the service is active; from a job, `curl http://10.87.0.1:3128/attest` prints the fingerprint; a CONNECT without a token gets `407`; with a token from `buildpool-egress token --host index.crates.io` (test key pair), `curl --proxy http://buildpool:<token>@10.87.0.1:3128 https://index.crates.io/config.json` succeeds and `https://example.com` through the same token is refused; as the `buildpool-egress` user, `getent hosts index.crates.io` answers and `curl -m3 http://169.254.169.254/` fails with "No route to host".
 
-### N2: Refuse workers that do not isolate jobs (fm-oj7pc.2)
+### N2: Refuse workers that do not isolate jobs
 
 **Goal:** `None` is true: the worker rejects all job traffic except the proxy, jobs cannot reach each other, and the controller runs a job only on a worker that just proved it.
 **Live caller:** `connect` (`engine.rs:450-485`) calls the probe for every job.
@@ -232,7 +225,7 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
 **Tests (pure, on `judge`):** `a_probe_with_every_check_rejected_passes`, `a_probe_that_reached_the_internet_refuses_the_worker`, `a_probe_that_reached_the_engine_api_ssh_or_metadata_refuses_the_worker`, `a_probe_check_refused_or_timed_out_refuses_the_worker`, `a_probe_whose_dns_answered_refuses_the_worker`, `a_probe_with_missing_or_extra_lines_refuses_the_worker`. The busybox error text the script maps to `rejected` is taken from a real run on the test worker **[guess: busybox prints "No route to host" for `EHOSTUNREACH`]**.
 **Acceptance on the test worker:** take the worker out of the config when idle and reapply the bootstrap. A `None` job: `curl https://example.com`, `curl https://index.crates.io/config.json`, the metadata `PUT`, `<gateway>:1234` and `<gateway>:22` fail with "No route to host", and `nslookup example.com` gets no answer. Two jobs at once: one listens with `nc -l -p 8080`, the other cannot connect to its address, and the bridge rule's counter went up. A worker with the table deleted (`nft delete table inet buildpool`) is refused with a reason that lists every failing check, `internet` among them (the judge lists all of them, not the first); then reload and stop the worker. Record the probe's time.
 
-### E5: Sign per-job egress tokens in the controller (fm-oj7pc.2)
+### E5: Sign per-job egress tokens in the controller
 
 **Goal:** an `Allow` job gets a token for its run hosts and the proxy address in its environment, and its Docker build gets one for its build hosts.
 **Live caller:** `Session::execute` (`dagger.rs:134-257`) for `Allow` jobs.
@@ -247,7 +240,7 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
 **Tests:** `an_allow_job_is_accepted_with_egress_configured`, `a_job_setting_a_proxy_variable_is_refused`, `a_signing_key_readable_by_others_is_refused`, `the_probe_refuses_a_worker_with_another_key`, `debug_output_never_shows_a_token` (the token is never in `Debug`, logs or error text).
 **Acceptance on the test worker:** with a key pair, an `Allow { hosts: ["index.crates.io"] }` job reaches `https://index.crates.io/config.json` and not `https://example.com`; the metadata address and `<gateway>:1234` still fail; a Docker context with `RUN curl -fsS https://index.crates.io/config.json` builds with that build list and fails without it; **building the same context twice with two different tokens hits the cache the second time** (else question Q4); a non-fresh `Allow` job run twice with the same hosts hits the exec cache.
 
-### E6: Let jobs and the CLI list the hosts they may reach (fm-oj7pc.2)
+### E6: Let jobs and the CLI list the hosts they may reach
 
 **Goal:** the CLI and the example config expose the allowlist.
 **Live caller:** `buildpool run --allow-host`.
@@ -256,39 +249,33 @@ Phase 1 of foreman waits only on J (its merge commit is R, the controller phase 
 - Modify `crates/buildpool-cli/src/main.rs` (~478 → ~492): `--allow-host HOST` (repeatable) for the run list and `--build-allow-host HOST` for the Docker build list; none means `Network::None`.
 - Modify `buildpool.example.toml`: an `[egress]` table.
 - Modify `README.md`: the flags, the key setup with `openssl`, `buildpool-egress token` for checks, the probe.
-- Modify `DESIGN.md:72`: network isolation is covered, and how.
+- Modify `DESIGN.md` to document how Buildpool enforces network isolation.
 
 **Tests:** `allow_host_flags_build_an_allow_list`, `no_flags_mean_no_network`.
-**Acceptance on the test worker:** foreman phase 1's acceptance list for U2: `curl https://example.com` fails with `None`, `curl https://index.crates.io` succeeds with `--allow-host index.crates.io`, and the metadata address fails in both. Then `cargo fetch --locked` of a small lockfile with `--allow-host index.crates.io --allow-host static.crates.io` and an empty cargo cache succeeds.
+**Acceptance on the test worker:** `curl https://example.com` fails with `None`, `curl https://index.crates.io` succeeds with `--allow-host index.crates.io`, and the metadata address is blocked in both cases. Then verify that `cargo fetch --locked` with a small lockfile and an empty Cargo cache succeeds when the job passes `--allow-host index.crates.io --allow-host static.crates.io`.
 
 ## Rollout
 
-1. **R, phase 1's controller.** R is J's merge commit, which is before N1. foreman's phase 1 release names R, and phase 1's controller stays at R until step 4. Between N1's merge and step 4, `main` is not deployable to phase 1's controller: a controller past N1 refuses every phase 1 submission.
-2. **N0 now**, on the test worker. Then every worker and the ASG launch template run N0's bootstrap at N0's merge commit (B0) before foreman's phase 1 release. A worker named in the config moves per the reapply order in Decisions. Fleet: update the launch template, pause the submitters, terminate each instance once idle, and let the ASG relaunch it, until every instance runs B0. It changes nothing for jobs that need the internet.
-3. **Workers and launch templates stay at B0 until step 4.** A bootstrap from N2 or later rejects all job traffic, so a phase 1 job on it (from R, which sends no host list) would fail its check for real. E4 merges before N2, so N2's bootstrap is the single deny-all switch.
-4. **The switch, at one commit S with N1 to E6, in this order:**
-   1. The controller moves from R to S. A foreman pinned before U2 now gets a 400 and runs its checks on the Mac, logged (foreman's phase 1 fallback); the probe refuses B0 workers, so no job runs open.
-   2. Every worker moves from B0 to S's bootstrap, and the launch template with it. A worker named in the config is reapplied only when idle and out of the config, in the order in Decisions (the controller is idle at this step, since step 1 just moved it). A fleet's instances are never reapplied in place: update the launch template, pause the submitters, terminate the idle instances and let the ASG relaunch them.
-   3. foreman's phase 2 re-pin, which sends `run: Allow` with its `[permissions] network` list and `build: Allow` with its image hosts, is released. Its re-pin PR merges against S beforehand.
+1. Deploy J to the controller. Keep the controller at a version before N1 until callers are ready to supply network policies.
+2. Apply N0 to the EC2 test worker and complete its acceptance checks. Apply N0 to all workers and launch templates using the reapply order in Decisions. Keep them on N0 until the coordinated switch so existing jobs retain internet access.
+3. Prepare clients that send a network policy for both run and build steps, with host lists where needed.
+4. Roll out one version containing N1 through E6. Pause submissions and let active jobs finish before replacing the controller and workers.
+   1. Update the controller first. Older clients receive a 400 with the reason, and the controller refuses workers running the N0 bootstrap.
+   2. Reapply the worker bootstrap to each configured worker after it is idle and out of the config. For a fleet, update the launch template and replace the idle instances through the autoscaling group.
+   3. Verify the allowlist and deny-all behavior on an updated worker, then resume submissions with the updated clients.
 5. Stop the test worker after each EC2 check, with its EBS cache intact.
 
 ## EC2 access (owner's call Q2)
 
-Every EC2 check uses the test worker that `AGENTS.local.md` names. N0, E4, N2, E5 and E6 need SSM `SendCommand` and `StartSession` on that instance, and EC2 `DescribeInstances`, `StartInstances` and `StopInstances` on it. A clean launch from the bootstrap (recommended once, before more workers) also needs `RunInstances`, `TerminateInstances` and `iam:PassRole` for the worker role. The Mac needs AWS CLI v2, the Session Manager plugin and the v0.21.12 `dagger` CLI. None of this blocks merging; it blocks acceptance, and N0's acceptance blocks foreman's phase 1 release.
+Every EC2 check uses the test worker that `AGENTS.local.md` names. N0, E4, N2, E5 and E6 need SSM `SendCommand` and `StartSession` on that instance, and EC2 `DescribeInstances`, `StartInstances` and `StopInstances` on it. A clean launch from the bootstrap (recommended once, before more workers) also needs `RunInstances`, `TerminateInstances` and `iam:PassRole` for the worker role. The machine running acceptance checks needs AWS CLI v2, the Session Manager plugin and the v0.21.12 `dagger` CLI.
 
 ## Open questions
 
 - **Q1 (owner).** Ship `buildpool-egress` as a release asset from an owner-made tag, with provenance and immutable releases (recommended), or build it at boot from the tag?
 - **Q2 (owner).** Which AWS operator access may the EC2 checks use (above)? Recommended: a profile scoped to the test worker's instance and its role, plus `RunInstances` for one clean launch.
 - **Q3.** Mac workers take no jobs after the switch. Accept until Colima enforces the same (recommended, fail closed), or keep Mac workers for jobs that declare `None` without enforcement (not recommended: `None` would be false there)?
-- **Q4.** If E5 shows that the build token changes the Docker build cache key, every job rebuilds its image. Fallback: images built by CI and pulled by digest, with no build network in Buildpool. That changes foreman's phase 1 Docker-context-only decision, so it goes back to the foreman lane.
-- **Q5.** Port 443 only: `apt` over `http://` does not pass. The Ubuntu archive answers over HTTPS (`https://archive.ubuntu.com/…/Release` gave 200 on 2026-12-06), but `ubuntu:24.04` may lack `ca-certificates` **[guess]**, so foreman's Dockerfile would need a base image that has them. Recommended: keep the proxy CONNECT-only and fix it in the Dockerfile before the re-pin; the alternative is plain-HTTP forwarding for allowed hosts, which adds a second request path to the proxy.
-- **Q6 (foreman lane, next PR touching foreman's phase 1 plan).**
-  - Release preconditions: every worker and the ASG launch template run N0's bootstrap (B0, named by commit); phase 1's controller runs R.
-  - Precondition 6 adds, from a job: `<gateway>:1234` and the worker's IP on `:22` fail, and the metadata `PUT` fails with the nftables counter up; and from the controller: the engine address and the metadata address refuse a connection. Evidence recorded on fm-oj7pc.11.
-  - The U2 section: J (as R) and N0 (fm-oj7pc.11) gate phase 1's release; N1 to E6 gate phase 2; R stays before N1 through phase 1.
-  - `docs/testing.md` (PR F): jobs have internet only; metadata, the engine API, the worker and the tailnet are closed by N0.
-  - Phase 2 notes: the re-pin sends both the run and the build list; Q4's prebuilt fallback; Q5's HTTPS apt and CA bundle before the re-pin.
+- **Q4.** If E5 shows that the build token changes the Docker build cache key, every job rebuilds its image. The fallback is to build images in CI and pull them by digest, with no build network in Buildpool.
+- **Q5.** With a CONNECT-only proxy on port 443, Docker builds need HTTPS package sources and a base image that supports TLS verification. Verify whether `ubuntu:24.04` includes `ca-certificates` **[guess]** before using it with HTTPS apt.
 - **Q7.** Tailscale transport: anyone the tailnet rules allow to reach the engine port is root on the worker. Recommended: keep it documented as `tailscale serve` restricted to the submitter's node (N0's README), and add no code.
 
 ## Not verified
