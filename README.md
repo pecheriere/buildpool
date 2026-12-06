@@ -90,8 +90,14 @@ A named writable cache is keyed by the canonical source path and Linux platform.
 
 A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes. Source uploads from other submitting machines and a native executor for the full Foreman sandbox suite are follow-on work.
 
+## Foreman
+
+A Foreman checkout can be submitted to Buildpool using the CLI or the Rust controller client. The Dagger build benchmark used a Dockerfile with Foreman's toolchain and private writable caches scoped to the worktree. Start the controller on the machine that can read the worktrees.
+
+Foreman's own check and worker routing uses a separate build-box executor. Migrating it requires carrying over its cancellation and result handling and preserving isolation for worktree commands. The full Foreman sandbox suite has been verified directly on the native Linux test worker, with PostgreSQL 18 and Bubblewrap.
+
 ## Development
 
 Build and test this workspace on the dedicated AWS test instance. Use the pinned Dagger v0.21.12 client and engine for the initial adapter. Run `cargo test --workspace --locked` and `cargo build --workspace --locked` there. The job command accepts any language or tool supported by the selected image.
 
-See [the design](DESIGN.md) for provider and scheduling boundaries.
+See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.md](AGENTS.md) for repository and verification instructions.
