@@ -98,7 +98,7 @@ Foreman's own check and worker routing currently uses a separate build-box execu
 
 ## Rust client
 
-Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps the AWS SDK, Dagger SDK, and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature. The client reaches only loopback HTTP unless the `tls` feature is on, which adds HTTPS through rustls; the CLI enables it.
+Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps engine dependencies such as the AWS SDK and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature. The client reaches only loopback HTTP unless the `tls` feature is on, which adds HTTPS through rustls; the CLI enables it.
 
 ## Development
 

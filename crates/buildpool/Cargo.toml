@@ -16,7 +16,7 @@ engine = [
     "dep:aws-sdk-ec2",
     "dep:aws-sdk-sqs",
     "dep:axum",
-    "dep:dagger-sdk",
+    "dep:base64",
     "dep:futures",
     "dep:libc",
     "dep:rusqlite",
@@ -36,7 +36,7 @@ aws-sdk-autoscaling = { version = "1", default-features = false, features = ["de
 aws-sdk-ec2 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-sdk-sqs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 axum = { version = "0.8", optional = true }
-dagger-sdk = { version = "=0.21.12", optional = true }
+base64 = { workspace = true, optional = true }
 futures = { version = "0.3", optional = true }
 libc = { version = "0.2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
