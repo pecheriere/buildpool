@@ -12,7 +12,10 @@ on:
       - scripts/cut-release
       - scripts/crate-registry-status.py
       - scripts/test_crate_registry_status.py
+      - Cargo.toml
       - crates/buildpool/Cargo.toml
+      - LICENSE-MIT
+      - LICENSE-APACHE
 
 permissions:
   contents: read
@@ -83,7 +86,9 @@ jobs:
           "$binary" --help
           "$binary" serve --help
           mkdir dist
-          tar -czf "dist/buildpool-$VERSION-$PLATFORM.tar.gz" -C "target/$TARGET/release" buildpool
+          tar -czf "dist/buildpool-$VERSION-$PLATFORM.tar.gz" \
+            -C "target/$TARGET/release" buildpool \
+            -C "$GITHUB_WORKSPACE" LICENSE-MIT LICENSE-APACHE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: buildpool-${{ matrix.platform }}
@@ -109,18 +114,15 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           python3 -B -m unittest discover -s scripts -p 'test_crate_registry_status.py'
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            metadata=$(cargo metadata --locked --no-deps --format-version 1)
-            if ! jq -e '
-              .packages[] | select(.name == "buildpool")
-              | ((.license // .license_file // "") | length > 0)
-            ' <<< "$metadata" > /dev/null; then
-              echo "::error::The Buildpool crate needs license or license-file metadata before publishing."
-              exit 1
-            fi
-          fi
+          metadata=$(cargo metadata --locked --no-deps --format-version 1)
+          jq -e '.packages[] | select(.name == "buildpool") | .license == "MIT OR Apache-2.0"' \
+            <<< "$metadata" > /dev/null
           cargo package --locked --package buildpool
-          checksum=$(sha256sum "target/package/buildpool-$VERSION.crate")
+          archive="target/package/buildpool-$VERSION.crate"
+          checksum=$(sha256sum "$archive")
+          for license in LICENSE-MIT LICENSE-APACHE; do
+            cmp "$license" <(tar -xzOf "$archive" "buildpool-$VERSION/$license")
+          done
           cargo package --locked --no-verify --package buildpool
           printf '%s\n' "$checksum" | sha256sum -c -
           echo "checksum=${checksum%% *}" >> "$GITHUB_OUTPUT"

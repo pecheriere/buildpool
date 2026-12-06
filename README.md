@@ -132,8 +132,7 @@ or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
 ### Rust library publishing
 
 The signed-tag release workflow also verifies and publishes the `buildpool`
-library to crates.io. The library must have approved license metadata before
-the first release. The published crate uses the same workspace version and
+library to crates.io. The published crate uses the same workspace version and
 signed commit as the binaries. GitHub publishes the binary release after
 crates.io confirms the matching crate checksum. If the crate upload already
 succeeded, rerunning the workflow verifies the existing checksum and continues.
@@ -145,3 +144,9 @@ publishes, add a [Trusted Publisher](https://crates.io/docs/trusted-publishing)
 for owner `pecheriere`, repository `buildpool`, workflow `release.yml`, and
 environment `crates-io`. Then revoke the bootstrap token and remove its secret.
 Subsequent signed releases use a temporary token from Trusted Publishing.
+
+## License
+
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the
+[MIT License](LICENSE-MIT), at your option. Both texts are included in the
+published crate and binary archives.
