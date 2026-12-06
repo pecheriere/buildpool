@@ -23,4 +23,4 @@ pub use config::{AwsConfig, AwsFleet, AwsInstance, Config, Market, Provider, Wor
 #[cfg(feature = "engine")]
 pub use engine::Pool;
 pub use history::{Attempt, Outcome, Percentiles, Stats, Timing};
-pub use job::{ContainerSource, Job, JobResult, Output, RunOptions};
+pub use job::{ContainerSource, Job, JobResult, Network, Networks, Output, RunOptions};

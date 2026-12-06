@@ -4,8 +4,8 @@ use crate::fleet::{self, Candidate, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
 use crate::{
-    Attempt, AwsConfig, Config, ContainerSource, Job, JobResult, Market, Outcome, RunOptions,
-    Stats, Timing, Worker, controller, history,
+    Attempt, AwsConfig, Config, ContainerSource, Job, JobResult, Market, Network, Outcome,
+    RunOptions, Stats, Timing, Worker, controller, history,
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt, stream};
@@ -117,6 +117,16 @@ impl Pool {
         ensure!(
             !options.timeout.is_zero(),
             "the job timeout must be positive"
+        );
+        job.network.validate()?;
+        ensure!(
+            matches!(job.container, ContainerSource::DockerContext(_))
+                || job.network.build == Network::None {},
+            "a job with an image has no build step, so its build network must be none"
+        );
+        ensure!(
+            job.network.run == Network::None {} && job.network.build == Network::None {},
+            "this Buildpool cannot give jobs network yet: it has no egress signing key"
         );
         ensure!(
             !job.env.contains_key("BUILDPOOL_CACHE_BUST"),
@@ -492,4 +502,56 @@ fn matches_request(worker: &Worker, target: Option<&Target>, request: &Request) 
             .provider
             .is_none_or(|provider| provider == worker.provider)
         && target.is_none_or(|target| target.market == Market::OnDemand || request.spot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Networks;
+
+    const CONFIG: &str = r#"default_platform = "linux/amd64"
+[[workers]]
+name = "engine"
+provider = "mac"
+platform = "linux/amd64"
+slots = 1"#;
+
+    fn refusal(run: Network, build: Network) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
+        let mut job = Job {
+            source: dir.path().into(),
+            container: ContainerSource::Image("alpine".into()),
+            argv: vec!["true".into()],
+            env: Default::default(),
+            exclude: vec![],
+            caches: Default::default(),
+            output: None,
+            fresh: false,
+            network: Networks { run, build },
+        };
+        pool.prepare(&mut job, &RunOptions::default())
+            .unwrap_err()
+            .to_string()
+    }
+
+    fn allow() -> Network {
+        Network::Allow {
+            hosts: vec!["index.crates.io".into()],
+        }
+    }
+
+    #[test]
+    fn an_allow_job_is_refused_without_egress() {
+        assert_eq!(
+            refusal(allow(), Network::None {}),
+            "this Buildpool cannot give jobs network yet: it has no egress signing key"
+        );
+    }
+
+    #[test]
+    fn a_build_allow_with_an_image_source_is_refused() {
+        let message = refusal(Network::None {}, allow());
+        assert!(message.contains("has no build step"), "{message}");
+    }
 }
