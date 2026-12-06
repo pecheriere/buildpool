@@ -1,0 +1,91 @@
+name: Release Buildpool egress proxy
+
+on:
+  push:
+    tags: ["egress-v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: buildpool-egress-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      tag-object: ${{ steps.tag.outputs.object }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the version and signed tag
+        id: tag
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          number='(0|[1-9][0-9]*)'
+          stable="$number\.$number\.$number"
+          if ! [[ "$version" =~ ^$stable$ ]]; then
+            echo "::error::Expected X.Y.Z in Cargo.toml"
+            exit 1
+          fi
+          [ "$GITHUB_REF_NAME" = "egress-v$version" ]
+          tag_object=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{tag}")
+          [ "$(git rev-parse "$tag_object^{commit}")" = "$(git rev-parse HEAD)" ]
+          signed_name=$(git cat-file tag "$tag_object" | sed -n '1,/^$/!d; s/^tag //p')
+          [ "$signed_name" = "$GITHUB_REF_NAME" ]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$PWD/.github/release-signers" verify-tag "$tag_object"
+          echo "object=$tag_object" >> "$GITHUB_OUTPUT"
+      - name: Build and smoke-test the Linux proxy
+        run: |
+          target=x86_64-unknown-linux-gnu
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$target"
+          cargo build --locked --release --target "$target" -p buildpool-egress --bin buildpool-egress
+          binary="target/$target/release/buildpool-egress"
+          "$binary" serve --help
+          "$binary" token --help
+          install -D -m 0755 "$binary" dist/buildpool-egress-linux-amd64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: buildpool-egress-linux-amd64
+          path: dist/buildpool-egress-linux-amd64
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: buildpool-egress-linux-amd64
+          path: dist
+      - name: Write the binary checksum
+        working-directory: dist
+        run: sha256sum buildpool-egress-linux-amd64 > buildpool-egress-linux-amd64.sha256
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/buildpool-egress-linux-amd64*
+      - name: Publish the verified tag and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_TAG_OBJECT: ${{ needs.build.outputs.tag-object }}
+        run: |
+          remote_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+          [ "$remote_object" = "$EXPECTED_TAG_OBJECT" ]
+          gh release create "$GITHUB_REF_NAME" \
+            dist/buildpool-egress-linux-amd64 dist/buildpool-egress-linux-amd64.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --latest=false

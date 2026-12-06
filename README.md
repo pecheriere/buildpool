@@ -98,13 +98,31 @@ Foreman's own check and worker routing currently uses a separate build-box execu
 
 ## Rust client
 
-Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps the AWS SDK, Dagger SDK, and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature. The client reaches only loopback HTTP unless the `tls` feature is on, which adds HTTPS through rustls; the CLI enables it.
+Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps engine dependencies such as the AWS SDK and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature. The client reaches only loopback HTTP unless the `tls` feature is on, which adds HTTPS through rustls; the CLI enables it.
 
 ## Development
 
 Build and test this workspace on the dedicated AWS test instance. Use the pinned Dagger v0.21.12 client and engine for the initial adapter. Run `cargo test --workspace --locked` and `cargo build --workspace --locked` there. The job command accepts any language or tool supported by the selected image.
 
 See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.md](AGENTS.md) for repository and verification instructions.
+
+### Continuous integration
+
+Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, and `cargo deny`. None of these need Docker, a Dagger engine or an AWS account. Checks that use a real engine or real AWS capacity are run by hand on a dedicated worker.
+
+### Dependency age
+
+Every crate version in `Cargo.lock` must have been published on crates.io at least 7 days before a pull request adds it. [`.github/scripts/crate_age.py`](.github/scripts/crate_age.py) compares `Cargo.lock` with the base branch's and fails on a newer version. The only exception is the oldest release that fixes a security advisory, listed with the advisory ID in [`.github/crate-age-allow.toml`](.github/crate-age-allow.toml).
+
+## Security
+
+Report vulnerabilities privately through [GitHub security advisories](https://github.com/pecheriere/buildpool/security/advisories/new). See [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the
+[MIT License](LICENSE-MIT), at your option. The published crate and standard
+CLI archives include both license texts.
 
 ## Stable CLI releases
 
@@ -145,8 +163,29 @@ for owner `pecheriere`, repository `buildpool`, workflow `release.yml`, and
 environment `crates-io`. Then revoke the bootstrap token and remove its secret.
 Subsequent signed releases use a temporary token from Trusted Publishing.
 
-## License
+## Egress proxy releases
 
-Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the
-[MIT License](LICENSE-MIT), at your option. Both texts are included in the
-published crate and binary archives.
+The maintainer enables immutable releases and protects `egress-v*` tags from
+updates and deletion in the repository settings. Then the maintainer signs an
+`egress-vX.Y.Z` tag on `main` using the workspace version in `Cargo.toml`. The
+workflow verifies the tag against `.github/release-signers` and publishes the
+Linux x86-64 proxy and its SHA-256 checksum with provenance.
+
+Run these commands from a clean checkout of the intended `main` commit, with
+`tag` set to the matching `egress-vX.Y.Z`.
+
+```sh
+git -c gpg.format=ssh tag -s "$tag" -m "Buildpool egress $tag"
+git push origin "refs/tags/$tag:refs/tags/$tag"
+```
+
+After the release publishes, verify the downloaded binary and the checksum
+before pinning its digest in the worker bootstrap.
+
+```sh
+gh release download "$tag" --repo pecheriere/buildpool --pattern 'buildpool-egress-linux-amd64*'
+shasum -a 256 -c buildpool-egress-linux-amd64.sha256
+gh attestation verify buildpool-egress-linux-amd64 --repo pecheriere/buildpool \
+  --signer-workflow pecheriere/buildpool/.github/workflows/release-egress.yml \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+```

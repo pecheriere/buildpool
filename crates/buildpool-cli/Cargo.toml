@@ -9,6 +9,8 @@ repository.workspace = true
 [[bin]]
 name = "buildpool"
 path = "src/main.rs"
+# The binary shares its name with the library, so their docs would collide.
+doc = false
 
 [dependencies]
 anyhow.workspace = true

@@ -565,7 +565,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ContainerSource, Job};
+    use crate::{ContainerSource, Job, Network, Networks};
 
     const CONFIG: &str = r#"default_platform = "linux/amd64"
 [[workers]]
@@ -590,6 +590,10 @@ slots = 1"#;
                 caches: Default::default(),
                 output: None,
                 fresh: false,
+                network: Networks {
+                    run: Network::None {},
+                    build: Network::None {},
+                },
             },
             options: Default::default(),
         };
@@ -626,6 +630,10 @@ slots = 1"#;
                 caches: Default::default(),
                 output: None,
                 fresh: false,
+                network: Networks {
+                    run: Network::None {},
+                    build: Network::None {},
+                },
             },
             options: Default::default(),
         };
@@ -673,6 +681,10 @@ slots = 1"#;
                 caches: Default::default(),
                 output: None,
                 fresh: false,
+                network: Networks {
+                    run: Network::None {},
+                    build: Network::None {},
+                },
             },
             options: Default::default(),
         };
