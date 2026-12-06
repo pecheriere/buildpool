@@ -4,6 +4,7 @@
 //! directory. Workers advertise a Linux platform and a fixed number of slots.
 mod aws;
 mod config;
+pub mod controller;
 mod dagger;
 mod fleet;
 mod history;
@@ -29,7 +30,10 @@ use tokio::{
     sync::OnceCell,
     time::{Instant, sleep_until, timeout},
 };
+use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Job {
     pub source: PathBuf,
     pub container: ContainerSource,
@@ -41,16 +45,21 @@ pub struct Job {
     pub fresh: bool,
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "kebab-case")]
 pub enum ContainerSource {
     Image(String),
     DockerContext(PathBuf),
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Output {
     pub path: PathBuf,
     pub destination: PathBuf,
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct JobResult {
     pub worker: String,
     pub slot: u16,
@@ -62,6 +71,8 @@ pub struct JobResult {
     pub timing: Timing,
 }
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RunOptions {
     pub platform: Option<String>,
     pub provider: Option<Provider>,
@@ -109,6 +120,15 @@ impl Pool {
         })
     }
 
+    pub(crate) fn managed(config: Config, database: controller::Database, dagger: PathBuf) -> Self {
+        Self {
+            config,
+            slots: Slots::Sqlite(database),
+            dagger,
+            aws: OnceCell::new(),
+        }
+    }
+
     pub fn workers(&self) -> &[Worker] {
         &self.config.workers
     }
@@ -137,17 +157,18 @@ impl Pool {
     }
 
     pub fn history(&self, since: Duration) -> Result<Vec<Attempt>> {
-        history::attempts(
-            self.slots.directory(),
-            now_ms().saturating_sub(milliseconds(since)),
-        )
+        let since_ms = now_ms().saturating_sub(milliseconds(since));
+        match &self.slots {
+            Slots::Files(dir) => history::attempts(dir, since_ms),
+            Slots::Sqlite(database) => database.history(since_ms),
+        }
     }
 
     pub fn stats(&self, since: Duration) -> Result<Stats> {
         Ok(Stats::from_attempts(&self.history(since)?))
     }
 
-    pub async fn run(&self, mut job: Job, options: RunOptions) -> Result<JobResult> {
+    pub(crate) fn prepare(&self, job: &mut Job, options: &RunOptions) -> Result<()> {
         ensure!(
             !job.argv.is_empty() && !job.argv[0].is_empty(),
             "a command is required"
@@ -180,24 +201,52 @@ impl Pool {
             .canonicalize()
             .context("resolving source directory")?;
         ensure!(job.source.is_dir(), "source must be a directory");
-        dagger::validate_paths(&job)?;
+        dagger::validate_paths(job)
+    }
+
+    pub(crate) fn request(&self, options: &RunOptions) -> Request {
+        Request {
+            platform: options
+                .platform
+                .clone()
+                .unwrap_or_else(|| self.config.default_platform.clone()),
+            provider: options.provider,
+            spot: options.spot_retries.is_some(),
+            submitted_ms: now_ms(),
+        }
+    }
+
+    pub async fn run(&self, mut job: Job, options: RunOptions) -> Result<JobResult> {
+        self.prepare(&mut job, &options)?;
+        let Slots::Files(dir) = &self.slots else {
+            bail!("use the controller to submit a managed job")
+        };
+        let ticket = Ticket::new(dir, self.request(&options))?;
+        self.run_ticket(job, options, &ticket, &CancellationToken::new())
+            .await
+    }
+
+    pub(crate) async fn run_ticket(
+        &self,
+        job: Job,
+        options: RunOptions,
+        ticket: &Ticket,
+        cancel: &CancellationToken,
+    ) -> Result<JobResult> {
+        let internal_paths = match &self.slots {
+            Slots::Files(_) => Vec::new(),
+            Slots::Sqlite(database) => database.internal_paths(),
+        };
 
         let submitted = Instant::now();
-        let ticket = Ticket::new(
-            self.slots.directory(),
-            Request {
-                platform: options
-                    .platform
-                    .clone()
-                    .unwrap_or_else(|| self.config.default_platform.clone()),
-                provider: options.provider,
-                spot: options.spot_retries.is_some(),
-                submitted_ms: now_ms(),
-            },
-        )?;
         let limit = u16::from(options.spot_retries.unwrap_or_default()) + 1;
         for number in 1..=limit {
             let started = Instant::now();
+            let prior_queue_ms = if number == 1 && ticket.is_managed() {
+                now_ms().saturating_sub(ticket.request.submitted_ms)
+            } else {
+                0
+            };
             let mut report = Attempt {
                 job: ticket.id.clone(),
                 attempt: number,
@@ -213,11 +262,29 @@ impl Pool {
                     ..Timing::default()
                 },
             };
-            ticket.waiting()?;
-            let connection = self
-                .acquire(&job.source, &ticket, number, options.wait_for_slot)
-                .await;
-            report.timing.queue_ms = milliseconds(started.elapsed());
+            if let Err(error) = ticket.waiting() {
+                report.outcome = if cancel.is_cancelled() {
+                    Outcome::Cancelled
+                } else {
+                    Outcome::InfrastructureError
+                };
+                report.timing.queue_ms = prior_queue_ms;
+                self.record(ticket, report, started, prior_queue_ms);
+                return Err(error);
+            }
+            let wait = options
+                .wait_for_slot
+                .saturating_sub(Duration::from_millis(prior_queue_ms));
+            let connection = if wait.is_zero() && !options.wait_for_slot.is_zero() {
+                Err(anyhow::anyhow!("job exceeded its queue deadline"))
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
+                    outcome = self.acquire(&job.source, ticket, number, wait) => outcome,
+                }
+            };
+            report.timing.queue_ms = prior_queue_ms.saturating_add(milliseconds(started.elapsed()));
             let Connected {
                 session,
                 _tunnel,
@@ -227,12 +294,15 @@ impl Pool {
             } = match connection {
                 Ok(connection) => connection,
                 Err(error) => {
-                    report.outcome = Outcome::QueueDeadline;
-                    self.record(report, started);
+                    report.outcome = if cancel.is_cancelled() {
+                        Outcome::Cancelled
+                    } else {
+                        Outcome::QueueDeadline
+                    };
+                    self.record(ticket, report, started, prior_queue_ms);
                     return Err(error);
                 }
             };
-            ticket.leased()?;
             report.worker = Some(slot.worker.name.clone());
             report.provider = Some(slot.worker.provider);
             report.market = target.as_ref().map(|target| target.market);
@@ -243,33 +313,46 @@ impl Pool {
                 .filter(|time| *time >= ticket.request.submitted_ms)
                 .map(|time| now_ms().saturating_sub(time));
 
-            let execution = timeout(
-                options.timeout,
-                session.execute(&job, &slot.worker, slot.number, &mut report.timing),
-            )
-            .await;
+            let execution = match ticket.leased(&slot.worker.name, slot.number) {
+                Ok(()) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    outcome = timeout(options.timeout, session.execute(&job, &slot.worker, slot.number, &mut report.timing, &internal_paths)) => Some(outcome),
+                },
+                Err(error) => Some(Ok(Err(error))),
+            };
             let _ = timeout(Duration::from_secs(5), session.shutdown()).await;
             drop(_tunnel);
             drop(slot);
             // A command result remains authoritative even if the worker
             // disappears just after returning it. Only a missing result can retry.
-            match execution {
+            if cancel.is_cancelled() || execution.is_none() {
+                report.outcome = Outcome::Cancelled;
+                self.record(ticket, report, started, prior_queue_ms);
+                bail!("job cancelled");
+            }
+            match execution.expect("no execution result is only possible on cancellation") {
                 Ok(Ok(mut result)) => {
                     report.outcome = if result.exit_code == 0 {
                         Outcome::Passed
                     } else {
                         Outcome::ExitNonzero
                     };
-                    report.timing.total_ms = milliseconds(started.elapsed());
-                    result.wall_ms = milliseconds(submitted.elapsed());
+                    report.timing.total_ms =
+                        prior_queue_ms.saturating_add(milliseconds(started.elapsed()));
+                    result.wall_ms = if ticket.is_managed() {
+                        now_ms().saturating_sub(ticket.request.submitted_ms)
+                    } else {
+                        milliseconds(submitted.elapsed())
+                    };
                     result.attempts = number;
                     result.timing = report.timing.clone();
-                    self.record(report, started);
+                    self.record(ticket, report, started, prior_queue_ms);
                     return Ok(result);
                 }
                 Err(error) => {
                     report.outcome = Outcome::Timeout;
-                    self.record(report, started);
+                    self.record(ticket, report, started, prior_queue_ms);
                     return Err(error).context("job exceeded its execution deadline");
                 }
                 Ok(Err(error)) => {
@@ -285,7 +368,7 @@ impl Pool {
                         report.outcome = Outcome::Interrupted;
                         retry = number < limit;
                     }
-                    self.record(report, started);
+                    self.record(ticket, report, started, prior_queue_ms);
                     if !retry {
                         return Err(error);
                     }
@@ -295,10 +378,10 @@ impl Pool {
         unreachable!("every attempt either returns or has another attempt available")
     }
 
-    fn record(&self, mut attempt: Attempt, start: Instant) {
+    fn record(&self, ticket: &Ticket, mut attempt: Attempt, start: Instant, queued_ms: u64) {
         attempt.finished_ms = now_ms();
-        attempt.timing.total_ms = milliseconds(start.elapsed());
-        if let Err(error) = history::append(self.slots.directory(), &attempt) {
+        attempt.timing.total_ms = queued_ms.saturating_add(milliseconds(start.elapsed()));
+        if let Err(error) = ticket.record(&attempt) {
             eprintln!("buildpool: could not record job timing: {error:#}");
         }
     }

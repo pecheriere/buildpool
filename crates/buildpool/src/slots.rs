@@ -1,5 +1,6 @@
-use crate::Worker;
+use crate::{Worker, controller::Database, queue::Request};
 use anyhow::{Context, Result};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
@@ -9,113 +10,229 @@ use std::{
 pub struct Slot {
     pub worker: Worker,
     pub number: u16,
-    _lock: File,
-    _gate: File,
-    activity: PathBuf,
+    _lease: Lease,
 }
 
-impl Drop for Slot {
+enum Lease {
+    Files {
+        _lock: File,
+        _gate: File,
+        activity: PathBuf,
+    },
+    Sqlite {
+        database: Database,
+        worker: String,
+        number: u16,
+    },
+}
+
+impl Drop for Lease {
     fn drop(&mut self) {
-        let _ = touch(&self.activity);
+        let result = match self {
+            Self::Files { activity, .. } => touch(activity),
+            Self::Sqlite {
+                database,
+                worker,
+                number,
+            } => database.release_slot(worker, *number),
+        };
+        if let Err(error) = result {
+            eprintln!("buildpool: could not release worker slot state: {error:#}");
+        }
     }
 }
 
-pub(crate) struct Slots {
-    directory: PathBuf,
+pub(crate) enum Exclusive {
+    File { _guard: File },
+    Sqlite { database: Database, name: String },
+}
+
+impl Drop for Exclusive {
+    fn drop(&mut self) {
+        if let Self::Sqlite { database, name } = self
+            && let Err(error) = database.release_gate(name)
+        {
+            eprintln!("buildpool: could not release controller gate: {error:#}");
+        }
+    }
+}
+
+pub(crate) enum Slots {
+    Files(PathBuf),
+    Sqlite(Database),
 }
 
 impl Slots {
     pub(crate) fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory)
             .with_context(|| format!("creating slot state directory {}", directory.display()))?;
-        Ok(Self {
-            directory: directory.canonicalize()?,
-        })
+        Ok(Self::Files(directory.canonicalize()?))
     }
 
-    pub(crate) fn directory(&self) -> &Path {
-        &self.directory
+    pub(crate) fn exclusive(&self, name: &str) -> Result<Option<Exclusive>> {
+        match self {
+            Self::Files(dir) => Ok(lock(&dir.join(format!("{name}.gate")), false)?
+                .map(|file| Exclusive::File { _guard: file })),
+            Self::Sqlite(database) => Ok(database.gate(name)?.then(|| Exclusive::Sqlite {
+                database: database.clone(),
+                name: name.into(),
+            })),
+        }
     }
 
-    pub(crate) fn exclusive(&self, name: &str) -> Result<Option<File>> {
-        lock(&self.directory.join(format!("{name}.gate")), false)
-    }
-
-    pub(crate) fn is_draining(&self, name: &str) -> bool {
-        self.directory.join(format!("{name}.draining")).is_file()
+    pub(crate) fn worker_flags(&self, name: &str) -> Result<(bool, bool)> {
+        match self {
+            Self::Files(dir) => Ok((
+                dir.join(format!("{name}.draining")).is_file(),
+                dir.join(format!("{name}.retiring")).is_file(),
+            )),
+            Self::Sqlite(database) => database.worker_flags(name),
+        }
     }
 
     pub(crate) fn mark_draining(&self, name: &str) -> Result<()> {
-        touch(&self.directory.join(format!("{name}.draining")))
-    }
-
-    pub(crate) fn is_retiring(&self, name: &str) -> bool {
-        self.directory.join(format!("{name}.retiring")).is_file()
+        match self {
+            Self::Files(dir) => touch(&dir.join(format!("{name}.draining"))),
+            Self::Sqlite(database) => database.set_draining(name, false),
+        }
     }
 
     pub(crate) fn mark_retiring(&self, name: &str) -> Result<()> {
-        self.mark_draining(name)?;
-        touch(&self.directory.join(format!("{name}.retiring")))
+        match self {
+            Self::Files(dir) => {
+                self.mark_draining(name)?;
+                touch(&dir.join(format!("{name}.retiring")))
+            }
+            Self::Sqlite(database) => database.set_draining(name, true),
+        }
     }
 
     pub(crate) fn clear_draining(&self, name: &str) -> Result<()> {
-        for suffix in ["retiring", "draining"] {
-            match std::fs::remove_file(self.directory.join(format!("{name}.{suffix}"))) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        match self {
+            Self::Files(dir) => {
+                for flag in ["retiring", "draining"] {
+                    match std::fs::remove_file(dir.join(format!("{name}.{flag}"))) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(())
             }
+            Self::Sqlite(database) => database.clear_draining(name),
         }
-        Ok(())
     }
 
     pub(crate) fn reset_idle(&self, name: &str) -> Result<()> {
-        touch(&self.directory.join(format!("{name}.activity")))
+        match self {
+            Self::Files(dir) => touch(&dir.join(format!("{name}.activity"))),
+            Self::Sqlite(database) => database.touch(name),
+        }
     }
 
     pub(crate) fn idle_for(&self, name: &str) -> Result<Duration> {
-        let activity = self.directory.join(format!("{name}.activity"));
-        let file = open(&activity)?;
-        Ok(file.metadata()?.modified()?.elapsed().unwrap_or_default())
+        match self {
+            Self::Files(dir) => {
+                let file = open(&dir.join(format!("{name}.activity")))?;
+                Ok(file.metadata()?.modified()?.elapsed().unwrap_or_default())
+            }
+            Self::Sqlite(database) => Ok(Duration::from_millis(database.idle_ms(name)?)),
+        }
     }
 
     pub(crate) fn occupied(&self, worker: &Worker) -> Result<u32> {
-        let mut busy = 0;
-        for number in 1..=worker.slots.get() {
-            if lock(&self.slot_path(worker, number), false)?.is_none() {
-                busy += 1;
+        match self {
+            Self::Files(dir) => {
+                let mut busy = 0;
+                for num in 1..=worker.slots.get() {
+                    if lock(&slot_path(dir, worker, num), false)?.is_none() {
+                        busy += 1;
+                    }
+                }
+                Ok(busy)
             }
+            Self::Sqlite(database) => database.occupied(&worker.name, worker.slots.get()),
         }
-        Ok(busy)
     }
 
     pub(crate) fn try_acquire(&self, worker: &Worker) -> Result<Option<Slot>> {
-        let Some(gate) = lock(&self.directory.join(format!("{}.gate", worker.name)), true)? else {
-            return Ok(None);
-        };
-        if self.is_draining(&worker.name) {
-            return Ok(None);
-        }
-        for number in 1..=worker.slots.get() {
-            if let Some(file) = lock(&self.slot_path(worker, number), false)? {
-                let activity = self.directory.join(format!("{}.activity", worker.name));
-                touch(&activity)?;
-                return Ok(Some(Slot {
-                    worker: worker.clone(),
-                    number,
-                    _lock: file,
-                    _gate: gate,
-                    activity,
-                }));
+        match self {
+            Self::Files(dir) => {
+                let Some(gate) = lock(&dir.join(format!("{}.gate", worker.name)), true)? else {
+                    return Ok(None);
+                };
+                if self.worker_flags(&worker.name)?.0 {
+                    return Ok(None);
+                }
+                for number in 1..=worker.slots.get() {
+                    if let Some(file) = lock(&slot_path(dir, worker, number), false)? {
+                        let activity = dir.join(format!("{}.activity", worker.name));
+                        touch(&activity)?;
+                        return Ok(Some(Slot {
+                            worker: worker.clone(),
+                            number,
+                            _lease: Lease::Files {
+                                _lock: file,
+                                _gate: gate,
+                                activity,
+                            },
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            Self::Sqlite(database) => {
+                Ok(database
+                    .lease(&worker.name, worker.slots.get())?
+                    .map(|number| Slot {
+                        worker: worker.clone(),
+                        number,
+                        _lease: Lease::Sqlite {
+                            database: database.clone(),
+                            worker: worker.name.clone(),
+                            number,
+                        },
+                    }))
             }
         }
-        Ok(None)
     }
 
-    fn slot_path(&self, worker: &Worker, number: u16) -> PathBuf {
-        self.directory
-            .join(format!("{}-{number}.lock", worker.name))
+    pub(crate) fn pending(&self) -> Result<Vec<Request>> {
+        match self {
+            Self::Files(dir) => crate::queue::pending(dir),
+            Self::Sqlite(database) => database.pending(),
+        }
     }
+
+    pub(crate) fn state<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
+        let bytes = match self {
+            Self::Files(dir) => match std::fs::read(dir.join(name)) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            },
+            Self::Sqlite(database) => database.state(name)?,
+        };
+        bytes
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    pub(crate) fn save_state(&self, name: &str, value: &impl Serialize) -> Result<()> {
+        match self {
+            Self::Files(dir) => {
+                let mut file = tempfile::NamedTempFile::new_in(dir)?;
+                serde_json::to_writer(file.as_file_mut(), value)?;
+                file.persist(dir.join(name))?;
+                Ok(())
+            }
+            Self::Sqlite(database) => database.save_state(name, &serde_json::to_vec(value)?),
+        }
+    }
+}
+
+fn slot_path(dir: &Path, worker: &Worker, number: u16) -> PathBuf {
+    dir.join(format!("{}-{number}.lock", worker.name))
 }
 
 pub(crate) fn open(path: &Path) -> Result<File> {
@@ -180,5 +297,26 @@ mod tests {
         assert!(second_pool.try_acquire(&worker).unwrap().is_none());
         first_pool.clear_draining(&worker.name).unwrap();
         assert!(second_pool.try_acquire(&worker).unwrap().is_some());
+    }
+
+    #[test]
+    fn sqlite_slot_and_drain_gates_are_mutually_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = "default_platform = \"linux/amd64\"\n[[workers]]\nname = \"engine\"\nprovider = \"mac\"\nplatform = \"linux/amd64\"\nslots = 1";
+        let db = Database::open(&dir.path().join("controller.sqlite"), config).unwrap();
+        let worker = crate::Config::parse(config).unwrap().workers.remove(0);
+        let pool = Slots::Sqlite(db.clone());
+        let another = Slots::Sqlite(db);
+        let lease = pool.try_acquire(&worker).unwrap().unwrap();
+        assert!(another.exclusive(&worker.name).unwrap().is_none());
+        assert!(another.try_acquire(&worker).unwrap().is_none());
+        drop(lease);
+        let gate = another.exclusive(&worker.name).unwrap().unwrap();
+        assert!(pool.try_acquire(&worker).unwrap().is_none());
+        pool.mark_draining(&worker.name).unwrap();
+        drop(gate);
+        assert!(another.try_acquire(&worker).unwrap().is_none());
+        pool.clear_draining(&worker.name).unwrap();
+        assert!(another.try_acquire(&worker).unwrap().is_some());
     }
 }

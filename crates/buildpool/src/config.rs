@@ -122,8 +122,11 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let contents =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let config: Self =
-            toml::from_str(&contents).with_context(|| format!("parsing {}", path.display()))?;
+        Self::parse(&contents).with_context(|| format!("validating {}", path.display()))
+    }
+
+    pub fn parse(contents: &str) -> Result<Self> {
+        let config: Self = toml::from_str(contents).context("parsing Buildpool configuration")?;
         config.validate()?;
         Ok(config)
     }

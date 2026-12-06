@@ -1,0 +1,145 @@
+use super::database::{Database, timestamp_ms};
+use crate::queue::now_ms;
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+
+fn activity(conn: &Connection, name: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO workers(name,activity_ms) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET activity_ms=excluded.activity_ms",
+        params![name, timestamp_ms(now_ms())],
+    )?;
+    Ok(())
+}
+
+impl Database {
+    pub(crate) fn gate(&self, name: &str) -> Result<bool> {
+        self.transaction(|tx| Ok(tx.execute(
+            "INSERT OR IGNORE INTO gates(name) SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM leases WHERE worker=?1)",
+            [name],
+        )? == 1))
+    }
+
+    pub(crate) fn release_gate(&self, name: &str) -> Result<()> {
+        self.read(|conn| {
+            conn.execute("DELETE FROM gates WHERE name=?1", [name])?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn lease(&self, name: &str, count: u16) -> Result<Option<u16>> {
+        self.transaction(|tx| {
+            let blocked: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1) OR EXISTS(SELECT 1 FROM workers WHERE name=?1 AND draining)",
+                [name], |row| row.get(0),
+            )?;
+            if blocked { return Ok(None); }
+            let mut stmt = tx.prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2 ORDER BY slot")?;
+            let mut free = 1;
+            for slot in stmt.query_map(params![name,count], |row| row.get::<_,u32>(0))? {
+                if slot? != free { break; }
+                free += 1;
+            }
+            if free > u32::from(count) { return Ok(None); }
+            let slot: u16 = free.try_into()?;
+            tx.execute("INSERT INTO leases(worker,slot) VALUES(?1,?2)", params![name,slot])?;
+            activity(tx, name)?;
+            Ok(Some(slot))
+        })
+    }
+
+    pub(crate) fn release_slot(&self, name: &str, slot: u16) -> Result<()> {
+        self.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM leases WHERE worker=?1 AND slot=?2",
+                params![name, slot],
+            )?;
+            activity(tx, name)
+        })
+    }
+
+    pub(crate) fn occupied(&self, name: &str, slots: u16) -> Result<u32> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM leases WHERE worker=?1 AND slot<=?2",
+                params![name, slots],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    pub(crate) fn worker_flags(&self, name: &str) -> Result<(bool, bool)> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT draining,retiring FROM workers WHERE name=?1",
+                    [name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .unwrap_or_default())
+        })
+    }
+
+    pub(crate) fn set_draining(&self, name: &str, retiring: bool) -> Result<()> {
+        self.read(|conn| {
+            conn.execute(
+                "INSERT INTO workers(name,activity_ms,draining,retiring) VALUES(?1,?2,1,?3)
+                 ON CONFLICT(name) DO UPDATE SET draining=1,retiring=workers.retiring OR excluded.retiring",
+                params![name,timestamp_ms(now_ms()),retiring],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn clear_draining(&self, name: &str) -> Result<()> {
+        self.read(|conn| {
+            conn.execute(
+                "UPDATE workers SET draining=0,retiring=0 WHERE name=?1",
+                [name],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn touch(&self, name: &str) -> Result<()> {
+        self.read(|conn| activity(conn, name))
+    }
+
+    pub(crate) fn idle_ms(&self, name: &str) -> Result<u64> {
+        self.transaction(|tx| {
+            let now = now_ms();
+            tx.execute(
+                "INSERT OR IGNORE INTO workers(name,activity_ms) VALUES(?1,?2)",
+                params![name, timestamp_ms(now)],
+            )?;
+            let activity: i64 = tx.query_row(
+                "SELECT activity_ms FROM workers WHERE name=?1",
+                [name],
+                |row| row.get(0),
+            )?;
+            Ok(now.saturating_sub(u64::try_from(activity)?))
+        })
+    }
+
+    pub(crate) fn state(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM controller_state WHERE key=?1",
+                    [key],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    pub(crate) fn save_state(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.read(|conn| {
+            conn.execute(
+                "INSERT INTO controller_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![key,value],
+            )?;
+            Ok(())
+        })
+    }
+}

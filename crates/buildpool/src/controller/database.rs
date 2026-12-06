@@ -1,0 +1,623 @@
+use crate::{
+    Attempt, Config, Job, JobResult, RunOptions,
+    queue::{Request, now_ms},
+    slots,
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
+    pub job: Job,
+    #[serde(default)]
+    pub options: RunOptions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobView {
+    pub id: i64,
+    pub status: String,
+    pub config_version: i64,
+    pub submitted_ms: i64,
+    pub started_ms: Option<i64>,
+    pub finished_ms: Option<i64>,
+    pub worker: Option<String>,
+    pub slot: Option<u16>,
+    pub error: Option<String>,
+}
+
+impl JobView {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "succeeded" | "failed" | "cancelled" | "interrupted"
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobEvent {
+    pub id: i64,
+    pub at_ms: i64,
+    pub kind: String,
+    pub data: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerConfig {
+    pub version: i64,
+    pub toml: String,
+}
+
+pub(crate) struct Claimed {
+    pub id: i64,
+    pub job: Submission,
+    pub request: Request,
+}
+
+#[derive(Clone)]
+pub(crate) struct Database(Arc<Inner>);
+
+struct Inner {
+    connection: Mutex<Connection>,
+    _owner: File,
+    path: PathBuf,
+    notify: Notify,
+}
+
+const JOB_FIELDS: &str =
+    "id, status, config_version, submitted_ms, started_ms, finished_ms, worker, slot, error";
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL,
+    toml TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS config_history (version INTEGER PRIMARY KEY, toml TEXT NOT NULL, created_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status TEXT NOT NULL CHECK (status IN ('queued','scheduling','running','cancelling','succeeded','failed','cancelled','interrupted')),
+    config_version INTEGER NOT NULL,
+    submitted_ms INTEGER NOT NULL,
+    started_ms INTEGER,
+    finished_ms INTEGER,
+    worker TEXT,
+    slot INTEGER,
+    spec TEXT NOT NULL,
+    request TEXT NOT NULL,
+    result TEXT,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status, id);
+CREATE VIEW IF NOT EXISTS job_metrics AS
+    SELECT id AS job_id, status, config_version, worker, submitted_ms, started_ms, finished_ms,
+           started_ms - submitted_ms AS first_start_wait_ms,
+           finished_ms - submitted_ms AS elapsed_ms,
+           json_extract(spec,'$.job.source') AS source,
+           json_extract(spec,'$.job.argv') AS argv,
+           json_extract(request,'$.platform') AS platform
+    FROM jobs;
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES jobs(id),
+    at_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_by_job ON events(job_id, id);
+CREATE TABLE IF NOT EXISTS attempts (
+    job_id INTEGER NOT NULL REFERENCES jobs(id),
+    number INTEGER NOT NULL,
+    record TEXT NOT NULL,
+    finished_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.finished_ms')) VIRTUAL,
+    worker TEXT GENERATED ALWAYS AS (json_extract(record,'$.worker')) VIRTUAL,
+    provider TEXT GENERATED ALWAYS AS (json_extract(record,'$.provider')) VIRTUAL,
+    market TEXT GENERATED ALWAYS AS (json_extract(record,'$.market')) VIRTUAL,
+    platform TEXT GENERATED ALWAYS AS (json_extract(record,'$.platform')) VIRTUAL,
+    outcome TEXT GENERATED ALWAYS AS (json_extract(record,'$.outcome')) VIRTUAL,
+    queue_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.queue_ms')) VIRTUAL,
+    connection_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.connection_ms')) VIRTUAL,
+    aws_start_to_ready_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.aws_start_to_ready_ms')) VIRTUAL,
+    source_sync_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.source_sync_ms')) VIRTUAL,
+    source_uploaded_bytes INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.source_uploaded_bytes')) VIRTUAL,
+    environment_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.environment_ms')) VIRTUAL,
+    execution_request_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.execution_request_ms')) VIRTUAL,
+    export_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.export_ms')) VIRTUAL,
+    total_ms INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.total_ms')) VIRTUAL,
+    forced_execution INTEGER GENERATED ALWAYS AS (json_extract(record,'$.timing.forced_execution')) VIRTUAL,
+    PRIMARY KEY(job_id, number)
+);
+CREATE INDEX IF NOT EXISTS attempts_by_finish ON attempts(finished_ms);
+CREATE TABLE IF NOT EXISTS leases (
+    worker TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    job_id INTEGER REFERENCES jobs(id),
+    PRIMARY KEY(worker, slot)
+);
+CREATE TABLE IF NOT EXISTS gates (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS workers (
+    name TEXT PRIMARY KEY,
+    activity_ms INTEGER NOT NULL,
+    draining INTEGER NOT NULL DEFAULT 0,
+    retiring INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS controller_state (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+PRAGMA user_version = 1;
+"#;
+
+pub(super) fn timestamp_ms(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobView> {
+    Ok(JobView {
+        id: row.get(0)?,
+        status: row.get(1)?,
+        config_version: row.get(2)?,
+        submitted_ms: row.get(3)?,
+        started_ms: row.get(4)?,
+        finished_ms: row.get(5)?,
+        worker: row.get(6)?,
+        slot: row.get(7)?,
+        error: row.get(8)?,
+    })
+}
+
+fn event(connection: &Connection, job: i64, kind: &str, data: &Value) -> Result<()> {
+    connection.execute(
+        "INSERT INTO events(job_id, at_ms, kind, data) VALUES(?1,?2,?3,?4)",
+        params![
+            job,
+            timestamp_ms(now_ms()),
+            kind,
+            serde_json::to_string(data)?
+        ],
+    )?;
+    Ok(())
+}
+
+impl Database {
+    pub(crate) fn open(path: &Path, initial_config: &str) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Keep the pathname for the database lock stable even if callers pass
+        // a relative path. A controller exclusively owns this local database.
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)?;
+        let path = path.canonicalize()?;
+        let mut owner_path = path.as_os_str().to_os_string();
+        owner_path.push(".owner");
+        let owner = slots::lock(Path::new(&owner_path), false)?
+            .context("a controller already owns this database")?;
+        let mut conn = Connection::open(&path)?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure!(version <= 1, "database uses a newer schema version");
+        conn.execute_batch(SCHEMA)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<String> = tx
+            .query_row("SELECT toml FROM config WHERE id=1", [], |row| row.get(0))
+            .optional()?;
+        Config::parse(previous.as_deref().unwrap_or(initial_config))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO config(id,version,toml) VALUES (1,1,?1)",
+            [initial_config],
+        )?;
+        tx.execute("INSERT OR IGNORE INTO config_history(version,toml,created_ms) SELECT version,toml,?1 FROM config WHERE id=1", [timestamp_ms(now_ms())])?;
+        let interrupted = {
+            let mut stmt = tx.prepare(
+                "SELECT id,status FROM jobs WHERE status IN ('scheduling','running','cancelling')",
+            )?;
+            stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (id, previous) in interrupted {
+            let status = if previous == "cancelling" {
+                "cancelled"
+            } else {
+                "interrupted"
+            };
+            tx.execute(
+                "UPDATE jobs SET status=?1, finished_ms=?2,error='controller restarted' WHERE id=?3",
+                params![status, timestamp_ms(now_ms()), id],
+            )?;
+            event(&tx, id, status, &json!({"reason": "controller restarted"}))?;
+        }
+        // A restarted controller will only dispatch queued commands. The
+        // status of executions abandoned by a prior process is uncertain.
+        tx.execute_batch("DELETE FROM leases; DELETE FROM gates;")?;
+        tx.commit()?;
+        Ok(Self(Arc::new(Inner {
+            connection: Mutex::new(conn),
+            _owner: owner,
+            path,
+            notify: Notify::new(),
+        })))
+    }
+
+    pub(crate) fn internal_paths(&self) -> Vec<PathBuf> {
+        ["", ".owner", "-wal", "-shm", "-journal"]
+            .into_iter()
+            .map(|suffix| {
+                let mut path = self.0.path.as_os_str().to_os_string();
+                path.push(suffix);
+                PathBuf::from(path)
+            })
+            .collect()
+    }
+
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+        f(&conn)
+    }
+
+    pub(crate) fn transaction<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self
+            .0
+            .connection
+            .lock()
+            .map_err(|_| anyhow::anyhow!("database lock poisoned"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub(crate) fn notify(&self) -> &Notify {
+        &self.0.notify
+    }
+
+    pub(crate) fn config(&self) -> Result<ControllerConfig> {
+        self.read(|conn| {
+            Ok(
+                conn.query_row("SELECT version,toml FROM config WHERE id=1", [], |row| {
+                    Ok(ControllerConfig {
+                        version: row.get(0)?,
+                        toml: row.get(1)?,
+                    })
+                })?,
+            )
+        })
+    }
+
+    pub(crate) fn replace_config(
+        &self,
+        expected: i64,
+        contents: &str,
+    ) -> Result<Option<ControllerConfig>> {
+        self.transaction(|tx| {
+            let busy: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','scheduling','running','cancelling'))",[],|row|row.get(0))?;
+            if busy { return Ok(None); }
+            let count = tx.execute(
+                "UPDATE config SET version=version+1,toml=?1 WHERE id=1 AND version=?2", params![contents, expected],
+            )?;
+            if count != 1 { return Ok(None); }
+            tx.execute("INSERT INTO config_history(version,toml,created_ms) SELECT version,toml,?1 FROM config WHERE id=1", [timestamp_ms(now_ms())])?;
+            tx.execute("DELETE FROM controller_state WHERE key='aws-inventory.json'", [])?;
+            Ok(Some(ControllerConfig { version: expected + 1, toml: contents.into() }))
+        })
+    }
+
+    pub(crate) fn enqueue(&self, spec: &Submission, request: &Request) -> Result<JobView> {
+        let view = self.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO jobs(status,config_version,submitted_ms,spec,request) SELECT 'queued',version,?1,?2,?3 FROM config WHERE id=1",
+                params![timestamp_ms(request.submitted_ms), serde_json::to_string(spec)?, serde_json::to_string(request)?],
+            )?;
+            let id = tx.last_insert_rowid();
+            event(tx, id, "queued", &json!({}))?;
+            Ok(tx.query_row(&format!("SELECT {JOB_FIELDS} FROM jobs WHERE id=?1"), [id], job_row)?)
+        })?;
+        self.notify().notify_waiters();
+        Ok(view)
+    }
+
+    pub(crate) fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<JobView>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {JOB_FIELDS} FROM jobs WHERE id<?1 ORDER BY id DESC LIMIT ?2"
+            ))?;
+            Ok(stmt
+                .query_map(params![before.unwrap_or(i64::MAX), limit], job_row)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub(crate) fn job(&self, id: i64) -> Result<Option<JobView>> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!("SELECT {JOB_FIELDS} FROM jobs WHERE id=?1"),
+                    [id],
+                    job_row,
+                )
+                .optional()?)
+        })
+    }
+
+    pub(crate) fn result(&self, id: i64) -> Result<Option<JobResult>> {
+        self.read(|conn| {
+            let result: Option<String> = conn
+                .query_row("SELECT result FROM jobs WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?
+                .flatten();
+            result
+                .map(|result| serde_json::from_str(&result).map_err(Into::into))
+                .transpose()
+        })
+    }
+
+    pub(crate) fn claim(&self) -> Result<Option<Claimed>> {
+        let claimed =
+            self.transaction(|tx| {
+                let row: Option<(i64, String, String)> = tx.query_row(
+                "SELECT id,spec,request FROM jobs WHERE status='queued' ORDER BY id LIMIT 1", [],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).optional()?;
+                let Some((id, spec, request)) = row else {
+                    return Ok(None);
+                };
+                let job = serde_json::from_str(&spec)?;
+                let request = serde_json::from_str(&request)?;
+                tx.execute("UPDATE jobs SET status='scheduling' WHERE id=?1", [id])?;
+                event(tx, id, "scheduling", &json!({}))?;
+                Ok(Some(Claimed { id, job, request }))
+            })?;
+        if claimed.is_some() {
+            self.notify().notify_waiters();
+        }
+        Ok(claimed)
+    }
+
+    pub(crate) fn waiting(&self, id: i64) -> Result<()> {
+        let changed = self.transaction(|tx| {
+            let status: String =
+                tx.query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })?;
+            match status.as_str() {
+                "scheduling" => Ok(false),
+                "running" => {
+                    tx.execute(
+                        "UPDATE jobs SET status='scheduling',worker=NULL,slot=NULL WHERE id=?1",
+                        [id],
+                    )?;
+                    event(tx, id, "scheduling", &json!({"reason": "retry"}))?;
+                    Ok(true)
+                }
+                _ => bail!("job is no longer eligible to run"),
+            }
+        })?;
+        if changed {
+            self.notify().notify_waiters();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn running(&self, id: i64, worker: &str, slot: u16) -> Result<()> {
+        self.transaction(|tx| {
+            let row = tx.execute("UPDATE jobs SET status='running',worker=?1,slot=?2,started_ms=COALESCE(started_ms,?3) WHERE id=?4 AND status='scheduling'",
+                params![worker,slot,timestamp_ms(now_ms()),id])?;
+            ensure!(row == 1, "job is no longer eligible to run");
+            let lease = tx.execute("UPDATE leases SET job_id=?1 WHERE worker=?2 AND slot=?3 AND job_id IS NULL",
+                params![id, worker, slot])?;
+            ensure!(lease == 1, "the worker slot lease was lost");
+            event(tx, id, "running", &json!({"worker":worker,"slot":slot}))
+        })?;
+        self.notify().notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) fn cancel(&self, id: i64) -> Result<Option<JobView>> {
+        let view = self.transaction(|tx| {
+            let status: Option<String> = tx
+                .query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            let Some(status) = status else {
+                return Ok(None);
+            };
+            match status.as_str() {
+                "queued" => {
+                    tx.execute(
+                        "UPDATE jobs SET status='cancelled',finished_ms=?1 WHERE id=?2",
+                        params![timestamp_ms(now_ms()), id],
+                    )?;
+                    event(tx, id, "cancelled", &json!({}))?;
+                }
+                "scheduling" | "running" => {
+                    tx.execute("UPDATE jobs SET status='cancelling' WHERE id=?1", [id])?;
+                    event(tx, id, "cancelling", &json!({}))?;
+                }
+                _ => {}
+            }
+            Ok(Some(tx.query_row(
+                &format!("SELECT {JOB_FIELDS} FROM jobs WHERE id=?1"),
+                [id],
+                job_row,
+            )?))
+        })?;
+        self.notify().notify_waiters();
+        Ok(view)
+    }
+
+    pub(crate) fn finish(&self, id: i64, result: Result<JobResult>, shutdown: bool) -> Result<()> {
+        self.transaction(|tx| {
+            let status: String =
+                tx.query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })?;
+            let (status, result, error) = match status.as_str() {
+                "cancelling" => ("cancelled", None, None),
+                "scheduling" | "running" => match result {
+                    Ok(result) => (
+                        if result.exit_code == 0 {
+                            "succeeded"
+                        } else {
+                            "failed"
+                        },
+                        Some(serde_json::to_string(&result)?),
+                        None,
+                    ),
+                    Err(_) if shutdown => (
+                        "interrupted",
+                        None,
+                        Some("controller shutting down".to_owned()),
+                    ),
+                    Err(error) => ("failed", None, Some(format!("{error:#}"))),
+                },
+                _ => return Ok(()),
+            };
+            tx.execute(
+                "UPDATE jobs SET status=?1,result=?2,error=?3,finished_ms=?4 WHERE id=?5",
+                params![status, result, error, timestamp_ms(now_ms()), id],
+            )?;
+            event(tx, id, status, &json!({"error":error}))
+        })?;
+        self.notify().notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) fn pending(&self) -> Result<Vec<Request>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT request FROM jobs WHERE status IN ('queued','scheduling') ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut requests = Vec::new();
+            for row in rows {
+                let request: Request = serde_json::from_str(&row?)?;
+                if request.needs_aws() {
+                    requests.push(request);
+                }
+            }
+            Ok(requests)
+        })
+    }
+
+    pub(crate) fn record(&self, id: i64, attempt: &Attempt) -> Result<()> {
+        self.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO attempts(job_id,number,record) VALUES(?1,?2,?3)",
+                params![id, attempt.attempt, serde_json::to_string(attempt)?],
+            )?;
+            event(tx, id, "attempt", &serde_json::to_value(attempt)?)
+        })?;
+        self.notify().notify_waiters();
+        Ok(())
+    }
+
+    pub(crate) fn attempts(&self, id: i64) -> Result<Vec<Attempt>> {
+        self.read(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT record FROM attempts WHERE job_id=?1 ORDER BY number")?;
+            let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        })
+    }
+
+    pub(crate) fn history(&self, since_ms: u64) -> Result<Vec<Attempt>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT record FROM attempts WHERE finished_ms>=?1 ORDER BY finished_ms,job_id,number")?;
+            let rows = stmt.query_map([timestamp_ms(since_ms)], |row| row.get::<_,String>(0))?;
+            rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+        })
+    }
+
+    pub(crate) fn changes(&self, job: i64, after: i64) -> Result<Vec<JobEvent>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare("SELECT id,at_ms,kind,data FROM events WHERE job_id=?1 AND id>?2 ORDER BY id LIMIT 32")?;
+            let rows = stmt.query_map([job,after], |row| {
+                Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?))
+            })?;
+            rows.map(|row| {
+                let (id,at_ms,kind,data) = row?;
+                Ok(JobEvent { id, at_ms, kind, data: serde_json::from_str(&data)? })
+            }).collect()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ContainerSource;
+
+    const CONFIG: &str = r#"default_platform = "linux/amd64"
+[[workers]]
+name = "engine"
+provider = "mac"
+platform = "linux/amd64"
+slots = 1"#;
+
+    #[test]
+    fn restart_keeps_queue_and_marks_claimed_commands_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("controller.sqlite");
+        let db = Database::open(&path, CONFIG).unwrap();
+        assert!(Database::open(&path, CONFIG).is_err());
+        let spec = Submission {
+            job: Job {
+                source: dir.path().into(),
+                container: ContainerSource::Image("alpine".into()),
+                argv: vec!["true".into()],
+                env: Default::default(),
+                exclude: vec![],
+                caches: Default::default(),
+                output: None,
+                fresh: false,
+            },
+            options: Default::default(),
+        };
+        let req = Request {
+            platform: "linux/amd64".into(),
+            provider: None,
+            spot: false,
+            submitted_ms: now_ms(),
+        };
+        let one = db.enqueue(&spec, &req).unwrap();
+        let two = db.enqueue(&spec, &req).unwrap();
+        assert!(db.replace_config(1, CONFIG).unwrap().is_none());
+        assert_eq!(db.claim().unwrap().unwrap().id, one.id);
+        drop(db);
+        let db = Database::open(&path, CONFIG).unwrap();
+        assert_eq!(db.job(one.id).unwrap().unwrap().status, "interrupted");
+        assert_eq!(db.job(two.id).unwrap().unwrap().status, "queued");
+        assert_eq!(db.cancel(two.id).unwrap().unwrap().status, "cancelled");
+        assert_eq!(db.replace_config(1, CONFIG).unwrap().unwrap().version, 2);
+        assert!(db.replace_config(1, CONFIG).unwrap().is_none());
+    }
+}

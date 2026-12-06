@@ -37,19 +37,20 @@ pub enum Outcome {
     Passed,
     ExitNonzero,
     Interrupted,
+    Cancelled,
     Timeout,
     QueueDeadline,
     InfrastructureError,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Percentiles {
     pub samples: usize,
     pub p50_ms: Option<u64>,
     pub p95_ms: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Stats {
     pub attempts: usize,
     pub completed: usize,

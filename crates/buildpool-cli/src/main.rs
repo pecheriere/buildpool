@@ -1,10 +1,15 @@
-use anyhow::{Context, Result, ensure};
-use buildpool::{Config, ContainerSource, Job, Output, Pool, Provider, RunOptions};
+use anyhow::{Context, Result, bail, ensure};
+use buildpool::{
+    Config, ContainerSource, Job, JobResult, Output, Pool, Provider, RunOptions,
+    controller::{self, Client, ControllerConfig, ServeOptions, Submission},
+};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     collections::BTreeMap,
     io::{self, Write},
-    path::PathBuf,
+    net::SocketAddr,
+    num::NonZeroUsize,
+    path::{PathBuf, absolute},
     process::ExitCode,
     time::Duration,
 };
@@ -28,12 +33,35 @@ struct Cli {
         default_value = "dagger"
     )]
     dagger: PathBuf,
+    #[arg(long, global = true, env = "BUILDPOOL_SERVER")]
+    server: Option<String>,
     #[command(subcommand)]
     command: Action,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Run the persistent HTTP controller.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7347")]
+        listen: SocketAddr,
+        #[arg(long)]
+        database: Option<PathBuf>,
+        #[arg(long)]
+        workspace_root: PathBuf,
+        #[arg(long, default_value = "64")]
+        max_in_flight: NonZeroUsize,
+    },
+    /// Inspect or control jobs on the HTTP controller.
+    Jobs {
+        #[command(subcommand)]
+        action: Jobs,
+    },
+    /// Inspect or update the controller configuration.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// List configured worker capacity.
     Workers,
     /// Maintain configured AWS capacity and release idle workers.
@@ -90,12 +118,49 @@ enum Action {
         /// Print a timing summary to stderr after the result.
         #[arg(long)]
         timings: bool,
+        /// Submit via the controller and return the job ID immediately.
+        #[arg(long)]
+        detach: bool,
         #[arg(long, default_value_t = 180)]
         wait_seconds: u64,
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
         #[arg(last = true, required = true, num_args = 1..)]
         argv: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Jobs {
+    List {
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long, default_value_t = 100)]
+        limit: u32,
+    },
+    Show {
+        id: i64,
+    },
+    Watch {
+        id: i64,
+        #[arg(long)]
+        timings: bool,
+    },
+    Cancel {
+        id: i64,
+    },
+    Attempts {
+        id: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    Show,
+    Apply {
+        file: PathBuf,
+        #[arg(long)]
+        expect_version: Option<i64>,
     },
 }
 
@@ -150,14 +215,85 @@ fn cache_mounts(values: Vec<String>) -> Result<BTreeMap<String, PathBuf>> {
 }
 
 async fn run(cli: Cli) -> Result<u8> {
-    let config = Config::load(&cli.config)?;
     let state = cli
         .state_dir
         .unwrap_or_else(|| cli.config.with_file_name(".buildpool-state"));
-    let pool = Pool::new(config, &state, cli.dagger)?;
+    let local = || Pool::new(Config::load(&cli.config)?, &state, cli.dagger.clone());
+    let remote = || {
+        Client::new(
+            cli.server
+                .as_deref()
+                .context("pass --server or set BUILDPOOL_SERVER")?,
+            token()?,
+        )
+    };
     match cli.command {
+        Action::Serve {
+            listen,
+            database,
+            workspace_root,
+            max_in_flight,
+        } => {
+            let initial_config = match std::fs::read_to_string(&cli.config) {
+                Ok(config) => config,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error).context("reading controller's initial config"),
+            };
+            controller::serve(ServeOptions {
+                address: listen,
+                database: database.unwrap_or_else(|| state.join("controller.sqlite")),
+                workspace_root,
+                initial_config,
+                dagger: cli.dagger,
+                token: token()?,
+                max_in_flight,
+            })
+            .await?;
+            Ok(0)
+        }
+        Action::Jobs { action } => {
+            let client = remote()?;
+            match action {
+                Jobs::List { before, limit } => print_json(&client.list(before, limit).await?)?,
+                Jobs::Show { id } => print_json(&client.job(id).await?)?,
+                Jobs::Cancel { id } => print_json(&client.cancel(id).await?)?,
+                Jobs::Attempts { id } => print_json(&client.attempts(id).await?)?,
+                Jobs::Watch { id, timings } => {
+                    return wait_for_job(&client, id, timings, false).await;
+                }
+            }
+            Ok(0)
+        }
+        Action::Config { action } => {
+            let client = remote()?;
+            match action {
+                ConfigAction::Show => print_json(&client.config().await?)?,
+                ConfigAction::Apply {
+                    file,
+                    expect_version,
+                } => {
+                    let version = match expect_version {
+                        Some(version) => version,
+                        None => client.config().await?.version,
+                    };
+                    let toml = std::fs::read_to_string(&file)
+                        .with_context(|| format!("reading {}", file.display()))?;
+                    print_json(
+                        &client
+                            .replace_config(&ControllerConfig { version, toml })
+                            .await?,
+                    )?;
+                }
+            }
+            Ok(0)
+        }
         Action::Workers => {
-            for worker in pool.workers() {
+            let config = if cli.server.is_some() {
+                Config::parse(&remote()?.config().await?.toml)?
+            } else {
+                Config::load(&cli.config)?
+            };
+            for worker in &config.workers {
                 println!(
                     "{}\t{}\t{}\t{}",
                     worker.name, worker.provider, worker.platform, worker.slots
@@ -169,6 +305,11 @@ async fn run(cli: Cli) -> Result<u8> {
             once,
             interval_seconds,
         } => {
+            ensure!(
+                cli.server.is_none(),
+                "the controller manages AWS capacity when --server is set"
+            );
+            let pool = local()?;
             ensure!(
                 interval_seconds > 0,
                 "the reconciliation interval must be positive"
@@ -199,6 +340,15 @@ async fn run(cli: Cli) -> Result<u8> {
             since_seconds,
             attempts,
         } => {
+            if cli.server.is_some() {
+                ensure!(
+                    !attempts,
+                    "use jobs attempts JOB to read individual controller attempts"
+                );
+                print_json(&remote()?.stats(since_seconds).await?)?;
+                return Ok(0);
+            }
+            let pool = local()?;
             let since = Duration::from_secs(since_seconds);
             if attempts {
                 serde_json::to_writer_pretty(io::stdout().lock(), &pool.history(since)?)?;
@@ -222,6 +372,7 @@ async fn run(cli: Cli) -> Result<u8> {
             fresh,
             spot_retries,
             timings,
+            detach,
             wait_seconds,
             timeout_seconds,
             argv,
@@ -229,7 +380,7 @@ async fn run(cli: Cli) -> Result<u8> {
             let output = output
                 .zip(out)
                 .map(|(path, destination)| Output { path, destination });
-            let job = Job {
+            let mut job = Job {
                 source,
                 container: match (image, docker_context) {
                     (Some(image), None) => ContainerSource::Image(image),
@@ -250,6 +401,24 @@ async fn run(cli: Cli) -> Result<u8> {
                 timeout: Duration::from_secs(timeout_seconds),
                 spot_retries,
             };
+            if cli.server.is_some() {
+                job.source = absolute(&job.source)?;
+                if let ContainerSource::DockerContext(path) = &mut job.container {
+                    *path = absolute(&*path)?;
+                }
+                if let Some(output) = &mut job.output {
+                    output.destination = absolute(&output.destination)?;
+                }
+                let client = remote()?;
+                let submitted = client.submit(&Submission { job, options }).await?;
+                if detach {
+                    println!("{}", submitted.id);
+                    return Ok(0);
+                }
+                return wait_for_job(&client, submitted.id, timings, true).await;
+            }
+            ensure!(!detach, "--detach requires a controller URL");
+            let pool = local()?;
             let result = tokio::select! {
                 result = pool.run(job, options) => result?,
                 signal = tokio::signal::ctrl_c() => {
@@ -257,18 +426,69 @@ async fn run(cli: Cli) -> Result<u8> {
                     return Ok(130);
                 }
             };
-            io::stdout().lock().write_all(result.stdout.as_bytes())?;
-            io::stderr().lock().write_all(result.stderr.as_bytes())?;
-            if timings {
-                eprintln!(
-                    "buildpool: {} in {} ms across {} attempt(s); final attempt {}",
-                    result.worker,
-                    result.wall_ms,
-                    result.attempts,
-                    serde_json::to_string(&result.timing)?
-                );
+            print_result(result, timings)
+        }
+    }
+}
+
+fn token() -> Result<String> {
+    std::env::var("BUILDPOOL_API_TOKEN").context("set BUILDPOOL_API_TOKEN for the HTTP controller")
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    serde_json::to_writer_pretty(io::stdout().lock(), value)?;
+    println!();
+    Ok(())
+}
+
+fn print_result(result: JobResult, timings: bool) -> Result<u8> {
+    io::stdout().lock().write_all(result.stdout.as_bytes())?;
+    io::stderr().lock().write_all(result.stderr.as_bytes())?;
+    if timings {
+        eprintln!(
+            "buildpool: {} in {} ms across {} attempt(s), final attempt {}",
+            result.worker,
+            result.wall_ms,
+            result.attempts,
+            serde_json::to_string(&result.timing)?
+        );
+    }
+    Ok(result.exit_code)
+}
+
+async fn wait_for_job(
+    client: &Client,
+    id: i64,
+    timings: bool,
+    cancel_on_interrupt: bool,
+) -> Result<u8> {
+    let result = async {
+        let mut previous = String::new();
+        loop {
+            let view = client.job(id).await?;
+            if previous != view.status {
+                eprintln!("buildpool: job {id} {}", view.status);
+                previous = view.status.clone();
             }
-            Ok(result.exit_code)
+            if view.is_terminal() {
+                return match view.status.as_str() {
+                    "cancelled" => Ok(130),
+                    "interrupted" => bail!("job {id} was interrupted"),
+                    "failed" if view.error.is_some() => {
+                        bail!("job {id}: {}", view.error.unwrap_or_default())
+                    }
+                    _ => print_result(client.result(id).await?, timings),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::select! {
+        result = result => result,
+        signal = tokio::signal::ctrl_c() => {
+            signal.context("waiting for interrupt")?;
+            if cancel_on_interrupt { client.cancel(id).await?; }
+            Ok(130)
         }
     }
 }

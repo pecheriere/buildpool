@@ -16,9 +16,11 @@ Buildpool accepts a configured inventory of existing engines. The AWS adapter al
 
 **[call]** First available means the first *ready, compatible* slot that the scheduler can claim. A stopped instance contributes no ready slots. A worker with the wrong architecture or missing execution capability cannot take the job. If all compatible slots are busy, the submission waits for a slot until its queue deadline.
 
-For the first version, a single submission machine can dispatch to multiple engines. It uses OS locks in one shared state directory across invocations, checks engine readiness concurrently, and skips unavailable engines. This offers a usable path from one worker to a fixed fleet. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
+Direct mode uses OS locks in one shared state directory across invocations. It checks engine readiness concurrently and skips unavailable engines. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
 
-**[call]** For multiple submission machines, use one coordinator to persist jobs and atomically lease ready slots. The single-Mac mode can run the same interface locally. Workers enforce their local slot limits as well, renew leased jobs, and drain on shutdown. A lease needs an attempt ID so a lost worker's late completion cannot overwrite a newer attempt. On lost capacity, retry only when the caller declared the job retryable. Keep the coordinator reachable independently of any worker pool that can scale to zero.
+**[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records jobs already in progress as interrupted. Keep the controller reachable independently of any worker pool that can scale to zero.
+
+For a distributed worker protocol, have workers enforce local slot limits, renew leased jobs, and drain on shutdown. Give each lease an attempt ID so a lost worker's late completion cannot overwrite a newer attempt. On lost capacity, retry only when the caller declared the job retryable.
 
 ## Spot capacity and idle release
 
@@ -36,7 +38,7 @@ Record why work is waiting, such as busy slots, workers booting, incompatible ca
 
 ## Job analytics
 
-**[call]** Add per-attempt timing and outcomes alongside the single-instance AWS adapter. Start with a terminal summary and structured events keyed by job and attempt. Keep durable timing history outside ephemeral workers. Export traces and aggregate metrics through OpenTelemetry when a collector is configured. Dagger's spans can fill in engine-side details. The native Linux executor records the same top-level phases. [Dagger tracing](https://github.com/dagger/dagger#features) · [OpenTelemetry exporter configuration](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)
+**[call]** Keep job-level timestamps and per-attempt timing and outcomes in the controller's SQLite database, outside ephemeral workers. The CLI offers a timing summary and the API provides durable events keyed by job and attempt. Later, export traces and aggregate metrics through OpenTelemetry when a collector is configured. Dagger's spans can fill in engine-side details. A native Linux executor should record the same top-level phases. [Dagger tracing](https://github.com/dagger/dagger#features) · [OpenTelemetry exporter configuration](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)
 
 | Measurement | What it answers |
 | --- | --- |

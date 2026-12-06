@@ -10,12 +10,17 @@ aws-config = { version = "1", features = ["credentials-login"] }
 aws-sdk-autoscaling = "1"
 aws-sdk-ec2 = "1"
 aws-sdk-sqs = "1"
+axum = "0.8"
 dagger-sdk = "=0.21.12"
 futures = "0.3"
 libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde.workspace = true
 serde_json = "1"
 sha2 = "0.10"
+subtle = "2"
 tempfile = "3"
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.9"

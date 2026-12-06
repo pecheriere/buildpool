@@ -2,13 +2,13 @@ use crate::{
     Market, Provider, Worker,
     aws::{Aws, Group, InstanceState},
     config::{AwsConfig, AwsFleet, AwsInstance},
-    queue::{Request, now_ms, pending},
+    queue::{Request, now_ms},
     slots::Slots,
 };
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path, time::Duration};
+use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Candidate {
@@ -92,28 +92,19 @@ fn candidate(
     port: u16,
     slots: &Slots,
     owner: &str,
-) -> Option<Candidate> {
-    (!slots.is_draining(&worker.name)).then(|| Candidate {
+) -> Result<Option<Candidate>> {
+    if slots.worker_flags(&worker.name)?.0 {
+        return Ok(None);
+    }
+    Ok(Some(Candidate {
         worker,
         target: Some(Target {
             id: id.into(),
             market,
             port,
-            capacity_requested_ms: capacity_requested(slots.directory(), owner),
+            capacity_requested_ms: slots.state(&format!("capacity-{owner}"))?,
         }),
-    })
-}
-
-fn capacity_requested(root: &Path, name: &str) -> Option<u64> {
-    fs::read_to_string(root.join(format!("capacity-{name}")))
-        .ok()?
-        .parse()
-        .ok()
-}
-
-fn record_capacity_requested(root: &Path, name: &str, when: u64) -> Result<()> {
-    fs::write(root.join(format!("capacity-{name}")), when.to_string())?;
-    Ok(())
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -250,18 +241,13 @@ fn assign(
 }
 
 pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Result<Inventory> {
-    let path = slots.directory().join("aws-inventory.json");
-    let cached = || -> Inventory {
-        fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    };
-    let inventory = cached();
+    let cached =
+        || -> Result<Inventory> { Ok(slots.state("aws-inventory.json")?.unwrap_or_default()) };
+    let inventory = cached()?;
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
         return Ok(inventory);
     }
-    let Some(_guard) = slots.exclusive("aws-controller")? else {
+    let Some(_guard) = slots.exclusive(".fleet-reconcile")? else {
         return Ok(
             if now_ms().saturating_sub(inventory.refreshed_ms) <= 20_000 {
                 inventory
@@ -270,7 +256,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             },
         );
     };
-    let inventory = cached();
+    let inventory = cached()?;
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
         return Ok(inventory);
     }
@@ -280,7 +266,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         aws.notices(queue, |id| slots.mark_draining(&format!("ec2-{id}")))
             .await?;
     }
-    let requests = pending(slots.directory())?;
+    let requests = slots.pending()?;
     let capacities = view
         .fleets
         .iter()
@@ -295,7 +281,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             let mut draining_slots = 0;
             for member in group.members.iter().filter(|member| member.in_service) {
                 let worker = fleet_worker(fleet, &member.id);
-                if slots.is_draining(&worker.name) {
+                if slots.worker_flags(&worker.name)?.0 {
                     draining_slots += u32::from(fleet.slots_per_instance.get());
                 } else {
                     ready += 1;
@@ -326,7 +312,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             slots.reset_idle(&worker.name)?;
             let requested = now_ms();
             aws.start(&instance.instance_id).await?;
-            record_capacity_requested(slots.directory(), &instance.name, requested)?;
+            slots.save_state(&format!("capacity-{}", instance.name), &requested)?;
         } else if *state == InstanceState::Running {
             if retire_idle(slots, &worker, instance.idle_seconds, &requests)? {
                 aws.stop(&instance.instance_id).await?;
@@ -339,7 +325,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
                 instance.port.get(),
                 slots,
                 &instance.name,
-            ));
+            )?);
         }
     }
     for (i, (fleet, group)) in view.fleets.iter().enumerate() {
@@ -350,7 +336,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         if scaling_out {
             let requested = now_ms();
             aws.resize(&fleet.group, desired).await?;
-            record_capacity_requested(slots.directory(), &fleet.name, requested)?;
+            slots.save_state(&format!("capacity-{}", fleet.name), &requested)?;
         }
         let mut removed = false;
         for member in group.members.iter().filter(|member| member.in_service) {
@@ -371,7 +357,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
                 fleet.port.get(),
                 slots,
                 &fleet.name,
-            ));
+            )?);
         }
     }
 
@@ -379,9 +365,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         refreshed_ms: now_ms(),
         candidates,
     };
-    let mut temporary = tempfile::NamedTempFile::new_in(slots.directory())?;
-    serde_json::to_writer(temporary.as_file_mut(), &inventory)?;
-    temporary.persist(path)?;
+    slots.save_state("aws-inventory.json", &inventory)?;
     Ok(inventory)
 }
 
@@ -397,13 +381,15 @@ fn retire_idle(
     let Some(_gate) = slots.exclusive(&worker.name)? else {
         return Ok(false);
     };
-    if slots.is_draining(&worker.name) {
-        return Ok(slots.is_retiring(&worker.name));
+    let (draining, retiring) = slots.worker_flags(&worker.name)?;
+    if draining {
+        return Ok(retiring);
     }
     if requests
         .iter()
         .any(|request| request.platform == worker.platform)
-        || pending(slots.directory())?
+        || slots
+            .pending()?
             .iter()
             .any(|request| request.platform == worker.platform)
     {

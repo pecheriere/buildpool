@@ -1,4 +1,4 @@
-use crate::{Provider, slots};
+use crate::{Attempt, Provider, controller::Database, history, slots};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,8 +29,19 @@ impl Request {
 pub(crate) struct Ticket {
     pub id: String,
     pub request: Request,
-    dir: TempDir,
-    _alive: File,
+    storage: Storage,
+}
+
+enum Storage {
+    Files {
+        root: std::path::PathBuf,
+        dir: TempDir,
+        _alive: File,
+    },
+    Sqlite {
+        database: Database,
+        id: i64,
+    },
 }
 
 impl Ticket {
@@ -52,21 +63,50 @@ impl Ticket {
         Ok(Self {
             id,
             request,
-            dir,
-            _alive: alive,
+            storage: Storage::Files {
+                root: root.into(),
+                dir,
+                _alive: alive,
+            },
         })
     }
 
-    pub fn waiting(&self) -> Result<()> {
-        let mut new = NamedTempFile::new_in(self.dir.path())?;
-        serde_json::to_writer(new.as_file_mut(), &self.request)?;
-        new.persist(self.dir.path().join("waiting.json"))?;
-        Ok(())
+    pub fn managed(database: Database, id: i64, request: Request) -> Self {
+        Self {
+            id: id.to_string(),
+            request,
+            storage: Storage::Sqlite { database, id },
+        }
     }
 
-    pub fn leased(&self) -> Result<()> {
-        fs::remove_file(self.dir.path().join("waiting.json"))?;
-        Ok(())
+    pub fn is_managed(&self) -> bool {
+        matches!(&self.storage, Storage::Sqlite { .. })
+    }
+
+    pub fn waiting(&self) -> Result<()> {
+        match &self.storage {
+            Storage::Files { dir, .. } => {
+                let mut new = NamedTempFile::new_in(dir.path())?;
+                serde_json::to_writer(new.as_file_mut(), &self.request)?;
+                new.persist(dir.path().join("waiting.json"))?;
+                Ok(())
+            }
+            Storage::Sqlite { database, id } => database.waiting(*id),
+        }
+    }
+
+    pub fn leased(&self, worker: &str, slot: u16) -> Result<()> {
+        match &self.storage {
+            Storage::Files { dir, .. } => Ok(fs::remove_file(dir.path().join("waiting.json"))?),
+            Storage::Sqlite { database, id } => database.running(*id, worker, slot),
+        }
+    }
+
+    pub fn record(&self, attempt: &Attempt) -> Result<()> {
+        match &self.storage {
+            Storage::Files { root, .. } => history::append(root, attempt),
+            Storage::Sqlite { database, id } => database.record(*id, attempt),
+        }
     }
 }
 

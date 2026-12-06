@@ -8,7 +8,7 @@ Copy `buildpool.example.toml` to `buildpool.toml` and edit the inventory. It sho
 
 - The Mac entry uses the local Dagger engine and the selected Docker context unless an engine URI is specified. Use a dedicated Colima profile to set the VM's CPU, RAM, and disk budget.
 - Static AWS entries point to ready Dagger engines. Managed AWS entries can wake a configured EC2 instance or request capacity in a configured EC2 Auto Scaling group. Set each platform to match its engine's Linux architecture.
-- All invocations on the submission machine must use the same `--state-dir` and stable worker names to share slot limits. The default state directory is `.buildpool-state` beside the configuration file.
+- Use stable worker names to share slot limits. In direct mode, all invocations on the submission machine must use the same `--state-dir`. The default state directory is `.buildpool-state` beside the configuration file.
 
 ```sh
 buildpool --config buildpool.toml workers
@@ -16,6 +16,42 @@ buildpool --config buildpool.toml run --platform linux/amd64 --image alpine:3.22
 ```
 
 Run with `--provider mac` or `--provider aws` to constrain placement. Without a provider filter, the first reachable compatible worker with a free slot wins. Configure the same platform on eligible workers when you want either machine to produce the same target binary.
+
+## Controller and job history
+
+`buildpool serve` owns the queue, leases, AWS reconciliation, and job history. It binds to loopback and requires the same `BUILDPOOL_API_TOKEN` on the server and its clients. Start one controller per worker pool and use a local disk for its SQLite database. The default path is `.buildpool-state/controller.sqlite` beside the configuration file. Set `--max-in-flight` to limit how many jobs the controller can schedule or run at once. In this mode the controller performs the work of `manage`.
+
+```sh
+export BUILDPOOL_API_TOKEN="$(openssl rand -hex 32)"
+buildpool --config buildpool.toml serve --workspace-root /path/to/worktrees
+```
+
+From a second shell with the same token and a current directory under the workspace root:
+
+```sh
+export BUILDPOOL_SERVER=http://127.0.0.1:7347
+job_id=$(buildpool run --detach --source . --image alpine:3.22 -- uname -m)
+buildpool jobs list
+buildpool jobs watch "$job_id"
+buildpool jobs attempts "$job_id"
+buildpool stats --since-seconds 604800
+buildpool config show
+buildpool config apply buildpool.toml --expect-version 1
+```
+
+The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Queued jobs survive a restart. Jobs in progress at shutdown or found in progress on restart are marked interrupted, with pending cancellation preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
+
+The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events. Command stdout and stderr are available when the result is ready.
+
+SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
+
+```sql
+SELECT j.job_id, j.status, j.elapsed_ms, a.number, a.outcome,
+       a.queue_ms, a.source_sync_ms, a.execution_request_ms
+FROM job_metrics AS j
+LEFT JOIN attempts AS a USING (job_id)
+ORDER BY j.job_id DESC, a.number;
+```
 
 ## AWS lifecycle
 
@@ -30,13 +66,13 @@ buildpool --config buildpool.toml run --provider aws --platform linux/amd64 \
 buildpool --config buildpool.toml stats
 ```
 
-`run` can request capacity while a job waits. Keep `manage` running on the submitting machine to reconcile when no jobs are being submitted. Use the same state directory for both. `manage --once` performs one tick. Set `idle_seconds` to release idle capacity. A standalone instance stops with its EBS disk intact. A fleet worker is drained and retired down to the ASG minimum. Omit the setting to keep capacity warm.
+`run` can request capacity while a job waits. In direct mode, keep `manage` running on the submitting machine to reconcile when no jobs are being submitted. Use the same state directory for both. `manage --once` performs one tick. Set `idle_seconds` to release idle capacity. A standalone instance stops with its EBS disk intact. A fleet worker is drained and retired down to the ASG minimum. Omit the setting to keep capacity warm.
 
 An AWS fleet refers to an existing, dedicated ASG with instance-count capacity. Use instance types that can all provide the configured platform and slot count, preinstall the engine, and keep Buildpool as the only capacity controller for the group. Configure Spot groups in AWS with a Spot-only purchase policy, `price-capacity-optimized` allocation, and Capacity Rebalancing. Buildpool honors its own `max_instances` and the group's maximum. Optional `interruption_queue` is a dedicated SQS queue receiving EC2 rebalance recommendations and Spot interruption warnings from EventBridge.
 
 `--spot-retries N` opts a restartable command into Spot. `N` bounds retries after confirmed worker loss. Command exits and local timeouts are final. To allow requests for On-Demand fallback for Spot jobs, configure `fallback_after_seconds` on an On-Demand fleet. Cached build state on retired fleet workers is disposable. Automatic trusted seed publication is future work.
 
-`--timings` prints the final attempt's timings to stderr. `stats` reads local p50/p95 measurements and interruption counts. Add `--attempts` for individual JSON records. Connection and AWS startup overlap queue wait. Dagger's execution request includes image preparation and cache lookup. Uploaded bytes and exact Dagger cache hits require engine telemetry and are currently unavailable in the CLI's summary. Dagger sessions carry the job and attempt labels for trace correlation.
+`--timings` prints the final attempt's timings to stderr. `stats` reads p50/p95 measurements and interruption counts from the controller or the direct-mode state directory. For individual JSON records, use `jobs attempts ID` with the controller or `stats --attempts` in direct mode. Connection and AWS startup overlap queue wait. Dagger's execution request includes image preparation and cache lookup. Uploaded bytes and exact Dagger cache hits require engine telemetry and are currently unavailable in the CLI's summary. Dagger sessions carry the job and attempt labels for trace correlation.
 
 ## Builds
 
@@ -52,7 +88,7 @@ buildpool run --source . --platform linux/amd64 --image rust:1.99.1-bookworm \
 
 A named writable cache is keyed by the canonical source path and Linux platform. It persists across edits in one worktree. Distinct worktrees receive distinct cache volumes, which also means they have different action inputs when you enable those volumes. Use a regular file outside the mutable cache when exporting a build result. For example, a build wrapper can copy a binary to `/workspace/build-result`, then pass `--output build-result --out /path/to/new/file`.
 
-A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes. A shared coordinator across submitting machines and a native executor for the full Foreman sandbox suite are follow-on work.
+A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes. Source uploads from other submitting machines and a native executor for the full Foreman sandbox suite are follow-on work.
 
 ## Development
 

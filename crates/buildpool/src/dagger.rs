@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     time::Instant,
 };
@@ -21,6 +21,32 @@ use tokio::{
 };
 
 const PRIVATE_FILES: &[&str] = &["**/.git", "**/.env", "**/.env.*", "**/.aws", "**/.ssh"];
+
+fn private_files(root: &Path, internal_paths: &[PathBuf]) -> Result<Vec<String>> {
+    let mut excludes: Vec<String> = PRIVATE_FILES
+        .iter()
+        .map(|item| (*item).to_owned())
+        .collect();
+    for file in internal_paths {
+        if let Ok(relative) = file.strip_prefix(root) {
+            let relative = relative
+                .to_str()
+                .context("controller state path inside the source must be UTF-8")?;
+            let mut literal = String::new();
+            if relative.starts_with('!') {
+                literal.push('\\');
+            }
+            for character in relative.chars() {
+                if matches!(character, '*' | '?' | '[' | ']' | '\\') {
+                    literal.push('\\');
+                }
+                literal.push(character);
+            }
+            excludes.push(literal);
+        }
+    }
+    Ok(excludes)
+}
 
 pub(crate) struct Session {
     client: DefaultGraphQLClient,
@@ -111,14 +137,15 @@ impl Session {
         worker: &Worker,
         slot: u16,
         timing: &mut Timing,
+        internal_paths: &[PathBuf],
     ) -> Result<JobResult> {
-        let mut excludes = PRIVATE_FILES.to_vec();
+        let mut excludes = job.exclude.clone();
         excludes.extend([
-            ".buildpool-state",
-            ".buildpool-out",
-            "**/.buildpool-export-*",
+            ".buildpool-state".into(),
+            ".buildpool-out".into(),
+            "**/.buildpool-export-*".into(),
         ]);
-        excludes.extend(job.exclude.iter().map(String::as_str));
+        excludes.extend(private_files(&job.source, internal_paths)?);
         let sync = Instant::now();
         let source = self
             .query(
@@ -146,7 +173,7 @@ impl Session {
                 let prepare = Instant::now();
                 let container = self.query(
                     &format!("{{ host {{ directory(path: {}, exclude: {}) {{ dockerBuild {{ sync }} }} }} }}",
-                        json!(path.to_str().context("Docker context path must be UTF-8")?), json!(PRIVATE_FILES)),
+                        json!(path.to_str().context("Docker context path must be UTF-8")?), json!(private_files(path, internal_paths)?)),
                     "/host/directory/dockerBuild/sync",
                 ).await;
                 timing.environment_ms = Some(milliseconds(prepare.elapsed()));
