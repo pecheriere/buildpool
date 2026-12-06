@@ -6,7 +6,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +19,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 
-use crate::{Claims, fingerprint, unix_now, verify};
+use crate::caps::{PeerCounts, RefusalLog, enable_keepalive};
+use crate::{Claims, fingerprint, is_global, verify};
 
 /// The largest request head the proxy reads.
 const HEAD_LIMIT: usize = 8 * 1024;
@@ -42,6 +43,8 @@ pub struct Limits {
     pub upstream_timeout: Duration,
     /// Connections served at once; the next one is closed unanswered.
     pub max_connections: usize,
+    /// Connections served at once for one peer address; the next one is closed unanswered.
+    pub max_per_peer: usize,
 }
 
 impl Default for Limits {
@@ -50,9 +53,14 @@ impl Default for Limits {
             read_timeout: Duration::from_secs(10),
             upstream_timeout: Duration::from_secs(10),
             max_connections: 256,
+            max_per_peer: 64,
         }
     }
 }
+
+/// Reads the time since the Unix epoch, or `None` when it cannot be read. Injected so tests can
+/// fix it.
+pub type Clock = fn() -> Option<Duration>;
 
 /// Turns a host name into addresses. A trait so tests need no DNS.
 pub trait Resolve: Send + Sync + 'static {
@@ -74,12 +82,14 @@ impl Resolve for SystemResolver {
     }
 }
 
-/// Plain TCP.
+/// Plain TCP, with keepalive on the upstream socket.
 pub struct TcpConnector;
 
 impl Connect for TcpConnector {
     async fn connect(&self, addr: SocketAddr) -> io::Result<TcpStream> {
-        TcpStream::connect(addr).await
+        let stream = TcpStream::connect(addr).await?;
+        enable_keepalive(&stream);
+        Ok(stream)
     }
 }
 
@@ -130,33 +140,41 @@ enum Admitted {
         host: String,
         addrs: Vec<SocketAddr>,
         early: Vec<u8>,
+        /// The token's `expires_at`: the tunnel ends then.
+        expires_at: u64,
     },
 }
 
-/// The proxy: a verifying key, a resolver and a connector.
+/// The proxy: a verifying key, a resolver, a connector and a clock.
 pub struct Proxy<R, C> {
     key: VerifyingKey,
     resolver: R,
     connector: C,
     limits: Limits,
+    clock: Clock,
 }
 
 impl<R: Resolve, C: Connect> Proxy<R, C> {
-    pub fn new(key: VerifyingKey, resolver: R, connector: C, limits: Limits) -> Self {
+    pub fn new(key: VerifyingKey, resolver: R, connector: C, limits: Limits, clock: Clock) -> Self {
         Self {
             key,
             resolver,
             connector,
             limits,
+            clock,
         }
     }
 
-    /// Accepts connections for good, each on its own task, at most `max_connections` at once.
+    /// Accepts connections for good, each on its own task, at most `max_connections` at once and
+    /// `max_per_peer` for one peer address. A connection over either cap is closed at once.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> Infallible {
         let permits = Arc::new(Semaphore::new(self.limits.max_connections));
+        let peers = Arc::new(PeerCounts::default());
+        let peer_log = RefusalLog::new();
+        let total_log = RefusalLog::new();
         loop {
-            let stream = match listener.accept().await {
-                Ok((stream, _)) => stream,
+            let (stream, peer) = match listener.accept().await {
+                Ok(accepted) => accepted,
                 Err(error) => {
                     // Usually out of file descriptors: back off instead of spinning.
                     eprintln!("buildpool-egress: accept failed: {}", error.kind());
@@ -164,22 +182,51 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
                     continue;
                 }
             };
-            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            let ip = peer.ip().to_canonical();
+            let Some(peer_guard) = peers.enter(ip, self.limits.max_per_peer) else {
+                if peer_log.due() {
+                    eprintln!(
+                        "buildpool-egress: refused a connection: {ip} has {} open",
+                        self.limits.max_per_peer
+                    );
+                }
                 continue;
             };
+            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                if total_log.due() {
+                    eprintln!(
+                        "buildpool-egress: refused a connection: {} open in all",
+                        self.limits.max_connections
+                    );
+                }
+                continue;
+            };
+            enable_keepalive(&stream);
             let proxy = Arc::clone(&self);
             tokio::spawn(async move {
                 proxy.handle(stream).await;
                 drop(permit);
+                drop(peer_guard);
             });
         }
+    }
+
+    /// The expiry of a token as a time left from now; `None` when the clock cannot be read.
+    fn remaining(&self, expires_at: u64) -> Option<Duration> {
+        let now = (self.clock)()?;
+        Some(Duration::from_secs(expires_at).saturating_sub(now))
     }
 
     async fn handle(&self, mut client: TcpStream) {
         match self.admit(&mut client).await {
             Ok(Admitted::Attested) => {}
-            Ok(Admitted::Tunnel { host, addrs, early }) => {
-                if let Err(reason) = self.tunnel(client, &host, &addrs, early).await {
+            Ok(Admitted::Tunnel {
+                host,
+                addrs,
+                early,
+                expires_at,
+            }) => {
+                if let Err(reason) = self.tunnel(client, &host, &addrs, early, expires_at).await {
                     eprintln!("buildpool-egress: tunnel closed: {reason}");
                 }
             }
@@ -220,6 +267,7 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
                     host: host.to_owned(),
                     addrs,
                     early,
+                    expires_at: claims.expires_at,
                 })
             }
             _ => Err(METHOD_NOT_ALLOWED),
@@ -244,7 +292,9 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
         if user != PROXY_USER {
             return Err(PROXY_AUTH_REQUIRED);
         }
-        verify(token, &self.key, unix_now()).map_err(|_| PROXY_AUTH_REQUIRED)
+        // An unreadable clock refuses every token: fail closed.
+        let now = (self.clock)().ok_or(PROXY_AUTH_REQUIRED)?;
+        verify(token, &self.key, now.as_secs()).map_err(|_| PROXY_AUTH_REQUIRED)
     }
 
     /// Resolves `host` and returns its addresses at port 443, or refuses if any is not global.
@@ -266,13 +316,15 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
             .collect())
     }
 
-    /// After the 200: check the ClientHello names the host, connect to a vetted address and copy.
+    /// After the 200: check the ClientHello names the host, connect to a vetted address and copy
+    /// until either side closes or the token expires, whichever is first.
     async fn tunnel(
         &self,
         mut client: TcpStream,
         host: &str,
         addrs: &[SocketAddr],
         early: Vec<u8>,
+        expires_at: u64,
     ) -> Result<(), &'static str> {
         let (hello, sni) = timeout(
             self.limits.read_timeout,
@@ -288,8 +340,12 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
             .write_all(&hello)
             .await
             .map_err(|_| "upstream write failed")?;
-        // The tunnel ends when either side closes; how it ends is not an error worth a log line.
-        copy_bidirectional(&mut client, &mut upstream).await.ok();
+        let lifetime = self.remaining(expires_at).ok_or("clock unreadable")?;
+        // The tunnel ends when either side closes or at the deadline, which drops both sockets.
+        // How it ends is not an error worth a log line.
+        timeout(lifetime, copy_bidirectional(&mut client, &mut upstream))
+            .await
+            .ok();
         Ok(())
     }
 
@@ -406,55 +462,10 @@ async fn respond(client: &mut TcpStream, status: u16, reason: &str, body: &str) 
     client.shutdown().await.ok();
 }
 
-/// Whether `ip` is a public address: not loopback, private, link-local (the metadata address
-/// `169.254.169.254` included), CGNAT, unique-local, multicast, reserved or documentation. std's
-/// `is_global` is unstable, so this is the one definition.
-#[must_use]
-pub fn is_global(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_global_v4(v4),
-        IpAddr::V6(v6) => is_global_v6(v6),
-    }
-}
-
-fn is_global_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    let reserved = a == 0
-        || a == 10
-        || (a == 100 && (64..=127).contains(&b))
-        || a == 127
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 0 && (c == 0 || c == 2))
-        || (a == 192 && b == 168)
-        || (a == 198 && (b == 18 || b == 19))
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 224;
-    !reserved
-}
-
-fn is_global_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_global_v4(v4);
-    }
-    let [a, b, c, d, e, f, _, _] = ip.segments();
-    let reserved = (a, b, c, d, e, f) == (0, 0, 0, 0, 0, 0) // ::/96: unspecified, loopback, IPv4-compatible
-        || (a == 0x64 && b == 0xff9b) // NAT64
-        || (a == 0x100 && b == 0 && c == 0 && d == 0) // discard-only
-        || (a == 0x2001 && (b < 0x200 || b == 0xdb8)) // protocol assignments, Teredo, documentation
-        || a == 0x2002 // 6to4
-        || (a == 0x3fff && b < 0x1000) // documentation
-        || (a & 0xfe00) == 0xfc00 // unique-local
-        || (a & 0xffc0) == 0xfe80 // link-local
-        || (a & 0xffc0) == 0xfec0 // site-local
-        || (a & 0xff00) == 0xff00; // multicast
-    !reserved
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::net::Ipv4Addr;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -463,7 +474,7 @@ mod tests {
     use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
     use super::*;
-    use crate::sign;
+    use crate::{sign, unix_now};
 
     const GLOBAL: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
 
@@ -501,7 +512,7 @@ mod tests {
 
     impl Harness {
         fn token(&self, hosts: &[&str]) -> String {
-            self.token_expiring(hosts, unix_now() + 3600)
+            self.token_expiring(hosts, unix_now().unwrap().as_secs() + 3600)
         }
 
         fn token_expiring(&self, hosts: &[&str], expires_at: u64) -> String {
@@ -541,6 +552,14 @@ mod tests {
     }
 
     async fn start(answers: &[(&'static str, IpAddr)]) -> Harness {
+        start_with(answers, Limits::default(), unix_now).await
+    }
+
+    async fn start_with(
+        answers: &[(&'static str, IpAddr)],
+        limits: Limits,
+        clock: Clock,
+    ) -> Harness {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         tokio::spawn(async move {
@@ -566,7 +585,8 @@ mod tests {
             key.verifying_key(),
             resolver,
             connector,
-            Limits::default(),
+            limits,
+            clock,
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -698,46 +718,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_host_resolving_to_a_private_or_metadata_address_is_refused() {
-        let reserved = [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.1",
-            "169.254.169.254",
-            "100.64.0.1",
-            "0.0.0.0",
-            "224.0.0.1",
-            "255.255.255.255",
-            "192.0.2.1",
-            "198.51.100.1",
-            "203.0.113.1",
-            "::1",
-            "::",
-            "fe80::1",
-            "fc00::1",
-            "fd00::1",
-            "::ffff:10.0.0.1",
-            "::ffff:169.254.169.254",
-            "2001:db8::1",
-            "ff02::1",
-            "64:ff9b::a00:1",
-        ];
-        for text in reserved {
-            assert!(
-                !is_global(text.parse().unwrap()),
-                "{text} must not be global"
-            );
-        }
-        for text in [
-            "1.1.1.1",
-            "8.8.8.8",
-            "100.63.255.255",
-            "172.32.0.1",
-            "2606:4700:4700::1111",
-            "::ffff:1.1.1.1",
-        ] {
-            assert!(is_global(text.parse().unwrap()), "{text} must be global");
-        }
         let metadata = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
         let private = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
         let harness = start(&[
@@ -817,6 +797,95 @@ mod tests {
         let mut echoed = vec![0; hello.len()];
         stream.read_exact(&mut echoed).await.unwrap();
         assert_eq!(echoed, hello);
+    }
+
+    /// A test must fail, not hang, when the proxy never closes.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// 1000.95 s after the epoch: a token expiring at 1001 has 50 ms left.
+    fn clock_50_ms_before_1001() -> Option<Duration> {
+        Some(Duration::from_millis(1_000_950))
+    }
+
+    fn unreadable_clock() -> Option<Duration> {
+        None
+    }
+
+    #[tokio::test]
+    async fn a_pipelined_connect_and_client_hello_tunnel_intact() {
+        let harness = start(&[]).await;
+        let token = harness.token(&["example.com"]);
+        let hello = client_hello("example.com");
+        let mut request = connect_head("example.com:443", Some(&basic(&token))).into_bytes();
+        request.extend_from_slice(&hello);
+        let mut stream = TcpStream::connect(harness.proxy).await.unwrap();
+        stream.write_all(&request).await.unwrap();
+        let mut answer = vec![0; CONNECT_OK.len()];
+        stream.read_exact(&mut answer).await.unwrap();
+        assert_eq!(answer, CONNECT_OK);
+        let mut echoed = vec![0; hello.len()];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, hello, "the hello sent with the head arrived intact");
+    }
+
+    #[tokio::test]
+    async fn a_silent_client_is_closed_at_the_read_timeout() {
+        let limits = Limits {
+            read_timeout: Duration::from_millis(50),
+            ..Limits::default()
+        };
+        let harness = start_with(&[], limits, unix_now).await;
+        let mut stream = TcpStream::connect(harness.proxy).await.unwrap();
+        let mut answer = Vec::new();
+        timeout(WAIT, stream.read_to_end(&mut answer))
+            .await
+            .expect("the proxy closed the connection")
+            .unwrap();
+        assert!(harness.nothing_dialed());
+    }
+
+    #[tokio::test]
+    async fn a_peer_over_its_connection_cap_is_refused() {
+        let limits = Limits {
+            max_per_peer: 1,
+            ..Limits::default()
+        };
+        let harness = start_with(&[], limits, unix_now).await;
+        // Accepted in order: the first holds the peer's only place by staying silent.
+        let _first = TcpStream::connect(harness.proxy).await.unwrap();
+        let mut second = TcpStream::connect(harness.proxy).await.unwrap();
+        let mut answer = Vec::new();
+        timeout(WAIT, second.read_to_end(&mut answer))
+            .await
+            .expect("the proxy closed the second connection")
+            .unwrap();
+        assert!(answer.is_empty(), "closed unanswered");
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_closes_when_its_token_expires() {
+        let harness = start_with(&[], Limits::default(), clock_50_ms_before_1001).await;
+        let token = harness.token_expiring(&["example.com"], 1001);
+        let mut stream = harness.tunnel("example.com", &token).await;
+        let hello = client_hello("example.com");
+        stream.write_all(&hello).await.unwrap();
+        let mut echoed = vec![0; hello.len()];
+        stream.read_exact(&mut echoed).await.unwrap();
+        let mut rest = Vec::new();
+        timeout(WAIT, stream.read_to_end(&mut rest))
+            .await
+            .expect("the proxy closed the tunnel at the deadline")
+            .unwrap();
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_clock_refuses_every_token() {
+        let harness = start_with(&[], Limits::default(), unreadable_clock).await;
+        let token = harness.token(&["example.com"]);
+        let head = connect_head("example.com:443", Some(&basic(&token)));
+        assert_eq!(harness.status_of(head.as_bytes()).await, 407);
+        assert!(harness.nothing_dialed());
     }
 
     #[tokio::test]

@@ -51,18 +51,25 @@ async fn main() -> Result<()> {
             let listener = TcpListener::bind(listen)
                 .await
                 .with_context(|| format!("listen on {listen}"))?;
-            let proxy = Proxy::new(key, SystemResolver, TcpConnector, Limits::default());
+            let proxy = Proxy::new(
+                key,
+                SystemResolver,
+                TcpConnector,
+                Limits::default(),
+                unix_now,
+            );
             match Arc::new(proxy).serve(listener).await {}
         }
         Command::Token { key, hosts, ttl } => {
             let pem = std::fs::read_to_string(&key)
                 .with_context(|| format!("read signing key {}", key.display()))?;
             let key = signing_key_from_pem(&pem).context("parse the signing key")?;
+            let now = unix_now().context("the system clock reads before the Unix epoch")?;
             let claims = Claims {
                 job: "manual".to_owned(),
                 attempt: 0,
                 hosts,
-                expires_at: unix_now().saturating_add(ttl),
+                expires_at: now.as_secs().saturating_add(ttl),
             };
             println!("{}", sign(&claims, &key));
             Ok(())
