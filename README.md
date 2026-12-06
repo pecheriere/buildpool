@@ -90,11 +90,9 @@ A named writable cache is keyed by the canonical source path and Linux platform.
 
 A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes. Source uploads from other submitting machines are follow-on work.
 
-## Foreman
+## CI integration
 
-A Foreman checkout can be submitted to Buildpool using the CLI or the Rust controller client. The Dagger build benchmark used a Dockerfile with Foreman's toolchain and private writable caches scoped to the worktree. Start the controller on the machine that can read the worktrees.
-
-Foreman's own check and worker routing currently uses a separate build-box executor. The goal is for Foreman to submit all build, test, and CI jobs through Buildpool, starting with Dagger. The migration carries over the required project checks and validates the replacement's execution and isolation behavior. See the [migration design](DESIGN.md#build-test-and-ci-migration).
+Submit a checkout using the CLI or the Rust controller client. Start the controller on a machine that can read the checkout. Define the job's toolchain in a Dockerfile and cache dependencies in worktree-scoped writable volumes. See [Build, test, and CI integration](DESIGN.md#build-test-and-ci-integration).
 
 ## Rust client
 
