@@ -3,8 +3,8 @@ name = "buildpool-egress"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-# The same licence PR #1 sets for the workspace; main has no workspace licence field yet.
-license = "MIT OR Apache-2.0"
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["proxy"]

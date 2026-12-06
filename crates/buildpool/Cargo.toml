@@ -2,9 +2,11 @@
 name = "buildpool"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
+publish = ["crates-io"]
 license.workspace = true
 repository.workspace = true
+description = "Remote build execution pool and HTTP controller client"
+readme = "../../README.md"
 
 [features]
 default = ["engine"]

@@ -118,7 +118,9 @@ Report vulnerabilities privately through [GitHub security advisories](https://gi
 
 ## License
 
-Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+Licensed under either the [Apache License 2.0](LICENSE-APACHE) or the
+[MIT License](LICENSE-MIT), at your option. The published crate and standard
+CLI archives include both license texts.
 
 ## Stable CLI releases
 
@@ -142,6 +144,22 @@ bump immediately through the Actions UI or GitHub CLI.
 
 After the tap update merges, install with `brew install pecheriere/tap/buildpool`
 or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
+
+### Rust library publishing
+
+The signed-tag release workflow also verifies and publishes the `buildpool`
+library to crates.io. The published crate uses the same workspace version and
+signed commit as the binaries. GitHub publishes the binary release after
+crates.io confirms the matching crate checksum. If the crate upload already
+succeeded, rerunning the workflow verifies the existing checksum and continues.
+
+The first crate needs a short-lived crates.io token with the `publish-new` scope
+for `buildpool`. Store it as `CARGO_REGISTRY_BOOTSTRAP_TOKEN` in the repository's
+`crates-io` Actions environment before cutting the first crate release. After it
+publishes, add a [Trusted Publisher](https://crates.io/docs/trusted-publishing)
+for owner `pecheriere`, repository `buildpool`, workflow `release.yml`, and
+environment `crates-io`. Then revoke the bootstrap token and remove its secret.
+Subsequent signed releases use a temporary token from Trusted Publishing.
 
 ## Egress proxy releases
 
