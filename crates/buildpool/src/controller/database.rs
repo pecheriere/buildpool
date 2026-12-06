@@ -334,26 +334,45 @@ impl Database {
         })
     }
 
+    /// Claims the oldest queued job. A job whose stored spec or request no longer parses
+    /// is failed through `finish` and skipped, so one bad row never stops the scheduler.
     pub(crate) fn claim(&self) -> Result<Option<Claimed>> {
-        let claimed =
-            self.transaction(|tx| {
+        loop {
+            let step = self.transaction(|tx| {
                 let row: Option<(i64, String, String)> = tx.query_row(
-                "SELECT id,spec,request FROM jobs WHERE status='queued' ORDER BY id LIMIT 1", [],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            ).optional()?;
+                    "SELECT id,spec,request FROM jobs WHERE status='queued' ORDER BY id LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).optional()?;
                 let Some((id, spec, request)) = row else {
                     return Ok(None);
                 };
-                let job = serde_json::from_str(&spec)?;
-                let request = serde_json::from_str(&request)?;
                 tx.execute("UPDATE jobs SET status='scheduling' WHERE id=?1", [id])?;
-                event(tx, id, "scheduling", &json!({}))?;
-                Ok(Some(Claimed { id, job, request }))
+                let parsed = serde_json::from_str(&spec)
+                    .and_then(|job| Ok((job, serde_json::from_str(&request)?)));
+                Ok(Some(match parsed {
+                    Ok((job, request)) => {
+                        event(tx, id, "scheduling", &json!({}))?;
+                        Ok(Claimed { id, job, request })
+                    }
+                    Err(error) => Err((id, error)),
+                }))
             })?;
-        if claimed.is_some() {
-            self.notify().notify_waiters();
+            match step {
+                None => return Ok(None),
+                Some(Ok(claimed)) => {
+                    self.notify().notify_waiters();
+                    return Ok(Some(claimed));
+                }
+                Some(Err((id, error))) => self.finish(
+                    id,
+                    Err(anyhow::anyhow!(
+                        "this job was stored by another Buildpool version and no longer parses ({error}); submit it again"
+                    )),
+                    false,
+                )?,
+            }
         }
-        Ok(claimed)
     }
 
     pub(crate) fn waiting(&self, id: i64) -> Result<()> {
@@ -574,5 +593,48 @@ slots = 1"#;
         assert_eq!(db.cancel(two.id).unwrap().unwrap().status, "cancelled");
         assert_eq!(db.replace_config(1, CONFIG).unwrap().unwrap().version, 2);
         assert!(db.replace_config(1, CONFIG).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stored_job_that_no_longer_parses_fails_and_the_scheduler_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
+        let spec = Submission {
+            job: Job {
+                source: dir.path().into(),
+                container: ContainerSource::Image("alpine".into()),
+                argv: vec!["true".into()],
+                env: Default::default(),
+                exclude: vec![],
+                caches: Default::default(),
+                output: None,
+                fresh: false,
+            },
+            options: Default::default(),
+        };
+        let req = Request {
+            platform: "linux/amd64".into(),
+            provider: None,
+            spot: false,
+            submitted_ms: now_ms(),
+        };
+        let bad = db.enqueue(&spec, &req).unwrap();
+        let good = db.enqueue(&spec, &req).unwrap();
+        db.transaction(|tx| {
+            tx.execute("UPDATE jobs SET spec='{\"job\":{}}' WHERE id=?1", [bad.id])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.claim().unwrap().unwrap().id, good.id);
+        let failed = db.job(bad.id).unwrap().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(
+            failed
+                .error
+                .unwrap()
+                .contains("no longer parses (missing field"),
+        );
+        let events = db.changes(bad.id, 0).unwrap();
+        assert_eq!(events.last().unwrap().kind, "failed");
     }
 }

@@ -3,7 +3,7 @@ use crate::{Attempt, ContainerSource, JobResult, Pool, Stats, config::Config, qu
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
+    extract::{Path, Query, Request, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{
@@ -86,16 +86,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     });
-    let router = Router::new()
-        .route("/v1/jobs", get(list_jobs).post(submit))
-        .route("/v1/jobs/{id}", get(get_job).delete(cancel))
-        .route("/v1/jobs/{id}/result", get(get_result))
-        .route("/v1/jobs/{id}/events", get(events))
-        .route("/v1/jobs/{id}/attempts", get(attempts))
-        .route("/v1/stats", get(stats))
-        .route("/v1/config", get(get_config).put(put_config))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
-        .with_state(state.clone());
+    let router = router(state.clone());
 
     let signal = tokio::spawn({
         let stop = state.shutdown.clone();
@@ -124,6 +115,19 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
     scheduler?;
     http?;
     Ok(())
+}
+
+fn router(state: App) -> Router {
+    Router::new()
+        .route("/v1/jobs", get(list_jobs).post(submit))
+        .route("/v1/jobs/{id}", get(get_job).delete(cancel))
+        .route("/v1/jobs/{id}/result", get(get_result))
+        .route("/v1/jobs/{id}/events", get(events))
+        .route("/v1/jobs/{id}/attempts", get(attempts))
+        .route("/v1/stats", get(stats))
+        .route("/v1/config", get(get_config).put(put_config))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .with_state(state)
 }
 
 async fn wait_signal() -> Result<()> {
@@ -175,6 +179,9 @@ impl From<anyhow::Error> for ApiError {
 
 fn invalid(error: anyhow::Error) -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, format!("{error:#}"))
+}
+fn rejected(rejection: JsonRejection) -> ApiError {
+    invalid(anyhow::anyhow!(rejection.body_text()))
 }
 fn not_found() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "job not found".into())
@@ -228,8 +235,9 @@ fn prepare(state: &StateData, pool: &Pool, submission: &mut Submission) -> Resul
 
 async fn submit(
     State(state): State<App>,
-    Json(mut spec): Json<Submission>,
+    body: Result<Json<Submission>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<JobView>)> {
+    let Json(mut spec) = body.map_err(rejected)?;
     let pool = state.pool.read().await;
     prepare(&state, &pool, &mut spec).map_err(invalid)?;
     let request = pool.request(&spec.options);
@@ -290,8 +298,9 @@ async fn get_config(State(state): State<App>) -> ApiResult<Json<ControllerConfig
 
 async fn put_config(
     State(state): State<App>,
-    Json(config): Json<ControllerConfig>,
+    body: Result<Json<ControllerConfig>, JsonRejection>,
 ) -> ApiResult<Json<ControllerConfig>> {
+    let Json(config) = body.map_err(rejected)?;
     let validated = Config::parse(&config.toml).map_err(invalid)?;
     let mut pool = state.pool.write().await;
     let updated = state
@@ -468,5 +477,74 @@ async fn reconcile(state: App) {
             result = async { state.pool.read().await.reconcile().await } =>
                 if let Err(error) = result { eprintln!("buildpool: controller reconciliation failed: {error:#}"); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = r#"default_platform = "linux/amd64"
+[[workers]]
+name = "engine"
+provider = "mac"
+platform = "linux/amd64"
+slots = 1"#;
+    const TOKEN: &str = "test-token-with-enough-characters";
+
+    async fn send(method: reqwest::Method, path: &str, body: &str) -> (StatusCode, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
+        let pool = Pool::managed(
+            Config::parse(CONFIG).unwrap(),
+            database.clone(),
+            PathBuf::from("dagger"),
+        );
+        let state = Arc::new(StateData {
+            database,
+            root: dir.path().canonicalize().unwrap(),
+            dagger: PathBuf::from("dagger"),
+            pool: RwLock::new(Arc::new(pool)),
+            token: TOKEN.into(),
+            shutdown: CancellationToken::new(),
+            active: Mutex::new(HashMap::new()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        let response = reqwest::Client::new()
+            .request(method, format!("http://{address}{path}"))
+            .bearer_auth(TOKEN)
+            .header("content-type", "application/json")
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
+        let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+        let text = response.text().await.unwrap();
+        server.abort();
+        (status, text)
+    }
+
+    fn reason(text: &str) -> String {
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        value["error"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_malformed_submission_gets_a_json_400_with_the_reason() {
+        let body = r#"{"job":{"source":"/","container":{"kind":"image","value":"alpine"},"env":{},"exclude":[],"caches":{},"output":null,"fresh":false}}"#;
+        let (status, text) = send(reqwest::Method::POST, "/v1/jobs", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(reason(&text).contains("argv"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_config_gets_a_json_400_with_the_reason() {
+        let (status, text) = send(reqwest::Method::PUT, "/v1/config", r#"{"version":1}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(reason(&text).contains("toml"), "{text}");
     }
 }
