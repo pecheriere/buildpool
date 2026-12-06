@@ -63,16 +63,14 @@ Show time to a ready worker within queue wait if it overlaps. Measure each durat
 
 ## Validation
 
-The repository is public (owner's decision, 2026-12-06), so it holds no private infrastructure details. Run Rust builds and tests on the dedicated EC2 test box that the uncommitted `AGENTS.local.md` names. (owner's decision)
+Keep deployment-specific details in the untracked `AGENTS.local.md`. Run Rust builds and tests on the dedicated EC2 test worker that file names.
 
 Validate the existing execution behavior and the timing breakdown on the dedicated AWS box. For the single-box lifecycle, exercise wake from stopped, suppressing idle stop during an active job, and one clean idle stop. Before scaling the fleet, verify scale-out from zero, accounting for pending capacity, race-free scale-in, a simulated Spot interruption on retryable and non-retryable attempts, and stale completion rejection. Test hundreds of registered slots and concurrent claims against the coordinator. Mac runtime limits and parity require a separate Mac acceptance run when the owner authorizes one.
 
-## Build, test, and CI migration
+## Build, test, and CI integration
 
-The goal is to run all Foreman builds, tests, and CI jobs in Buildpool and offer the same language-agnostic interface to other projects. This includes replacing Foreman's remote build box and eventually the self-hosted GitHub Actions workers that run its CI. (owner's decision)
+Buildpool provides the same language-agnostic job interface for builds, tests, and CI. Callers decide which commands can run remotely and how to handle infrastructure failures. Buildpool owns source transfer, worker selection, leases, execution, cancellation, and metrics. A Rust integration can use the controller client with `default-features = false` to omit the engine dependencies.
 
-Foreman's check router and worker broker choose which commands may leave the worktree host and how to fall back when remote execution fails. A Buildpool adapter should let those callers keep their policy while Buildpool owns transfer, worker selection, leases, execution, cancellation, and metrics. Use the controller client with the engine feature disabled.
+Provision dependencies such as PostgreSQL in the test environment. Validate filesystem and network isolation, cancellation, and cache separation in Buildpool. Add nested sandbox support when a supported workload requires it.
 
-Start with Dagger for Foreman's retained checks. Provision job dependencies such as PostgreSQL in the test environment. Keep tests of supported Foreman behavior, including sandboxing for commands Foreman still launches itself. Retire tests specific to the old build-box scripts and runner infrastructure when those implementations are removed. Cover the replacement's filesystem and network isolation, cancellation, and cache separation in Buildpool. Add a nested-sandbox capability when a supported workload requires it.
-
-Before switching Foreman's broker, verify its worktree-relative working directories, live output, distinction between command exits and infrastructure failures, and cleanup on disconnect on the dedicated EC2 worker. For CI, have a GitHub integration submit the checks for a specific commit and report their results to GitHub. Carry over the project's required checks and scheduled suites before retiring the self-hosted runners.
+When integrating an existing test suite, verify worktree-relative working directories, live output, reporting of command exits and infrastructure failures, and cleanup on disconnect. A CI integration should submit required and scheduled checks for a specific commit and report results against that commit.
