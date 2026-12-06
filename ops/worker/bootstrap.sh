@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Buildpool worker bootstrap: EC2 user data, and safe to reapply over SSM on an
 # idle worker that is out of the controller config (see DESIGN.md, "Job
-# isolation on workers"). Ubuntu 24.04 only: `destroy table` needs nft 1.0.8+.
+# isolation on workers"). Ubuntu 24.04 only: `destroy table` needs nft 1.0.8+ and kernel 6.3+.
 set -Eeuo pipefail
 
 # A failed apply must not leave an engine running on a half-applied worker.
@@ -30,14 +30,6 @@ fi
 install -d -m 0755 /etc/buildpool /etc/docker /etc/systemd/resolved.conf.d \
   /etc/systemd/system/docker.service.d /etc/sysctl.d
 
-# br_netfilter makes bridged job-to-job frames pass through the forward chain.
-# Where it is loaded, phase 1 needs the accept below to keep them working;
-# without it the policy drop keeps them closed.
-job_to_job_rule=''
-if [ -d /sys/module/br_netfilter ]; then
-  job_to_job_rule='iifname "dagger0" oifname "dagger0" accept'
-fi
-
 cat >/etc/buildpool/buildpool.nft <<EOF
 destroy table inet buildpool
 
@@ -58,7 +50,10 @@ table inet buildpool {
     iifname "dagger0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } ip daddr != 10.87.0.0/16 counter reject with icmpx admin-prohibited
     ct state established,related accept
     iifname "dagger0" oifname != "dagger0" accept
-    ${job_to_job_rule}
+    # If br_netfilter is loaded, bridged job-to-job frames reach this chain; keep
+    # them working in phase 1 (N2 replaces this). Without it the rule only
+    # matches hairpinned traffic, which the bridge already passes.
+    iifname "dagger0" oifname "dagger0" accept
   }
 
   chain loopback {
@@ -117,8 +112,8 @@ apt_retry() {
   done
   return 1
 }
-apt_retry apt-get update -qq
-apt_retry apt-get install -y -qq docker.io nftables
+apt_retry apt-get -o DPkg::Lock::Timeout=300 update -qq
+apt_retry apt-get -o DPkg::Lock::Timeout=300 install -y -qq docker.io nftables
 systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
 
 # 3. Load the firewall before Docker. `enable --now` would load nothing on a
