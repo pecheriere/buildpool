@@ -105,3 +105,19 @@ Use `buildpool::controller::Client` with a Buildpool dependency that sets `defau
 Build and test this workspace on the dedicated AWS test instance. Use the pinned Dagger v0.21.12 client and engine for the initial adapter. Run `cargo test --workspace --locked` and `cargo build --workspace --locked` there. The job command accepts any language or tool supported by the selected image.
 
 See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.md](AGENTS.md) for repository and verification instructions.
+
+### Continuous integration
+
+Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, and `cargo deny`. None of these need Docker, a Dagger engine or an AWS account. Checks that use a real engine or real AWS capacity are run by hand on a dedicated worker.
+
+### Dependency age
+
+Every crate version in `Cargo.lock` must have been published on crates.io at least 7 days before a pull request adds it. [`.github/scripts/crate_age.py`](.github/scripts/crate_age.py) compares `Cargo.lock` with the base branch's and fails on a newer version. The only exception is the oldest release that fixes a security advisory, listed with the advisory ID in [`.github/crate-age-allow.toml`](.github/crate-age-allow.toml).
+
+## Security
+
+Report vulnerabilities privately through [GitHub security advisories](https://github.com/pecheriere/buildpool/security/advisories/new). See [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.

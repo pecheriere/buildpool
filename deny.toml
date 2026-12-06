@@ -1,0 +1,62 @@
+[graph]
+all-features = true
+# The platforms the workers and the owner's machines run on.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # All of these come from one place: dagger-sdk 0.21.12 depends on reqwest
+    # 0.11, hyper 0.14, h2 0.3, rustls 0.21 and webpki-roots 0.25. The pin is
+    # `=0.21.12` because the SDK must match the Dagger engine version, and the
+    # only newer SDK is the 1.0.0 beta line. The SDK talks to the local Dagger
+    # engine session on loopback, and buildpool opens no other connection with
+    # it, so these TLS code paths are not reachable from buildpool. The AWS SDK
+    # crates are configured without their legacy rustls stack, so they do not
+    # contribute. Remove these when the SDK is upgraded together with the
+    # engine to a release that uses reqwest 0.12 or newer.
+    { id = "RUSTSEC-2026-0258", reason = "h2 0.3 via reqwest 0.11 in dagger-sdk 0.21.12, pinned to the engine version; loopback engine session only" },
+    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21 via reqwest 0.11 in dagger-sdk 0.21.12, pinned to the engine version; loopback engine session only" },
+    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21 via reqwest 0.11 in dagger-sdk 0.21.12, pinned to the engine version; loopback engine session only" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 1 via reqwest 0.11 in dagger-sdk 0.21.12, pinned to the engine version; unmaintained, no vulnerability" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101 via rustls 0.21 in dagger-sdk 0.21.12, pinned to the engine version; loopback engine session only" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101 via rustls 0.21 in dagger-sdk 0.21.12, pinned to the engine version; loopback engine session only" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101 via rustls 0.21 in dagger-sdk 0.21.12, pinned to the engine version; loopback engine session only" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101 via rustls 0.21 in dagger-sdk 0.21.12, pinned to the engine version; loopback engine session only" },
+    { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.25 via reqwest 0.11 in dagger-sdk 0.21.12, pinned to the engine version; loopback engine session only" },
+]
+
+[licenses]
+version = 2
+unused-allowed-license = "allow"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+# The pinned dagger-sdk brings an older HTTP and TLS stack next to the current
+# one used by the AWS SDK and reqwest 0.12, so duplicates are reported, not
+# denied. Wildcards stay denied; workspace path dependencies are exempt.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
