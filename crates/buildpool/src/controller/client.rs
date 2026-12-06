@@ -25,6 +25,10 @@ impl Client {
             "controller URL must use HTTPS or loopback HTTP"
         );
         ensure!(
+            cfg!(feature = "tls") || url.scheme() != "https",
+            "this build of the Buildpool client has no TLS; use http://127.0.0.1 or enable the tls feature"
+        );
+        ensure!(
             url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
@@ -120,5 +124,30 @@ impl Client {
 
     pub async fn replace_config(&self, config: &ControllerConfig) -> Result<ControllerConfig> {
         self.request(Method::PUT, "/v1/config", Some(config)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Client;
+
+    #[cfg(not(feature = "tls"))]
+    #[test]
+    fn client_without_tls_refuses_an_https_server() {
+        let error = Client::new("https://controller.example.com", "token".into())
+            .err()
+            .expect("https must be refused without the tls feature");
+        assert!(error.to_string().contains("has no TLS"), "{error}");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn client_with_tls_accepts_an_https_server() {
+        assert!(Client::new("https://controller.example.com", "token".into()).is_ok());
+    }
+
+    #[test]
+    fn client_accepts_a_loopback_http_server() {
+        assert!(Client::new("http://127.0.0.1:8080", "token".into()).is_ok());
     }
 }
