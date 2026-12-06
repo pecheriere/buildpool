@@ -2,7 +2,11 @@
 name = "buildpool"
 version.workspace = true
 edition.workspace = true
-publish.workspace = true
+publish = ["crates-io"]
+
+description = "Remote build execution pool and HTTP controller client"
+homepage = "https://github.com/pecheriere/buildpool"
+readme = "../../README.md"
 
 [features]
 default = ["engine"]
