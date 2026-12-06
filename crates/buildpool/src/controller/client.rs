@@ -26,7 +26,7 @@ impl Client {
         );
         ensure!(
             cfg!(feature = "tls") || url.scheme() != "https",
-            "HTTPS controller URLs need the buildpool `tls` feature, which this build leaves out"
+            "this build of the Buildpool client has no TLS; use http://127.0.0.1 or enable the tls feature"
         );
         ensure!(
             url.username().is_empty()
@@ -133,15 +133,21 @@ mod tests {
 
     #[cfg(not(feature = "tls"))]
     #[test]
-    fn https_url_without_tls_feature_names_the_feature() {
+    fn client_without_tls_refuses_an_https_server() {
         let error = Client::new("https://controller.example.com", "token".into())
             .err()
             .expect("https must be refused without the tls feature");
-        assert!(error.to_string().contains("`tls` feature"), "{error}");
+        assert!(error.to_string().contains("has no TLS"), "{error}");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn client_with_tls_accepts_an_https_server() {
+        assert!(Client::new("https://controller.example.com", "token".into()).is_ok());
     }
 
     #[test]
-    fn loopback_http_url_is_accepted() {
+    fn client_accepts_a_loopback_http_server() {
         assert!(Client::new("http://127.0.0.1:8080", "token".into()).is_ok());
     }
 }
