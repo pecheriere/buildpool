@@ -19,12 +19,15 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      tag-object: ${{ steps.tag.outputs.object }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Check the version and signed tag
+        id: tag
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           number='(0|[1-9][0-9]*)'
@@ -34,9 +37,13 @@ jobs:
             exit 1
           fi
           [ "$GITHUB_REF_NAME" = "egress-v$version" ]
-          [ "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)" ]
+          tag_object=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{tag}")
+          [ "$(git rev-parse "$tag_object^{commit}")" = "$(git rev-parse HEAD)" ]
+          signed_name=$(git cat-file tag "$tag_object" | sed -n '1,/^$/!d; s/^tag //p')
+          [ "$signed_name" = "$GITHUB_REF_NAME" ]
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
-          git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$PWD/.github/release-signers" verify-tag "$GITHUB_REF_NAME"
+          git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$PWD/.github/release-signers" verify-tag "$tag_object"
+          echo "object=$tag_object" >> "$GITHUB_OUTPUT"
       - name: Build and smoke-test the Linux proxy
         run: |
           target=x86_64-unknown-linux-gnu
@@ -75,7 +82,10 @@ jobs:
       - name: Publish the verified tag and assets
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_TAG_OBJECT: ${{ needs.build.outputs.tag-object }}
         run: |
+          remote_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)
+          [ "$remote_object" = "$EXPECTED_TAG_OBJECT" ]
           gh release create "$GITHUB_REF_NAME" \
             dist/buildpool-egress-linux-amd64 dist/buildpool-egress-linux-amd64.sha256 \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --latest=false
