@@ -143,6 +143,44 @@ fn event(connection: &Connection, job: i64, kind: &str, data: &Value) -> Result<
     Ok(())
 }
 
+/// Moves a job to its terminal state and records the event, inside the caller's transaction.
+fn finish_in(
+    tx: &Transaction<'_>,
+    id: i64,
+    result: Result<JobResult>,
+    shutdown: bool,
+) -> Result<()> {
+    let status: String = tx.query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
+        row.get(0)
+    })?;
+    let (status, result, error) = match status.as_str() {
+        "cancelling" => ("cancelled", None, None),
+        "scheduling" | "running" => match result {
+            Ok(result) => (
+                if result.exit_code == 0 {
+                    "succeeded"
+                } else {
+                    "failed"
+                },
+                Some(serde_json::to_string(&result)?),
+                None,
+            ),
+            Err(_) if shutdown => (
+                "interrupted",
+                None,
+                Some("controller shutting down".to_owned()),
+            ),
+            Err(error) => ("failed", None, Some(format!("{error:#}"))),
+        },
+        _ => return Ok(()),
+    };
+    tx.execute(
+        "UPDATE jobs SET status=?1,result=?2,error=?3,finished_ms=?4 WHERE id=?5",
+        params![status, result, error, timestamp_ms(now_ms()), id],
+    )?;
+    event(tx, id, status, &json!({"error":error}))
+}
+
 impl Database {
     pub(crate) fn open(path: &Path, initial_config: &str) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
@@ -334,23 +372,49 @@ impl Database {
         })
     }
 
+    /// Claims the oldest queued job. A job whose stored spec or request no longer parses
+    /// is failed inside the same transaction and skipped, so one bad row never stops the
+    /// scheduler and never sits in `scheduling`.
     pub(crate) fn claim(&self) -> Result<Option<Claimed>> {
-        let claimed =
-            self.transaction(|tx| {
-                let row: Option<(i64, String, String)> = tx.query_row(
-                "SELECT id,spec,request FROM jobs WHERE status='queued' ORDER BY id LIMIT 1", [],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            ).optional()?;
+        let (claimed, changed) = self.transaction(|tx| {
+            let mut changed = false;
+            loop {
+                let row: Option<(i64, String, String)> = tx
+                    .query_row(
+                        "SELECT id,spec,request FROM jobs WHERE status='queued' ORDER BY id LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
                 let Some((id, spec, request)) = row else {
-                    return Ok(None);
+                    return Ok((None, changed));
                 };
-                let job = serde_json::from_str(&spec)?;
-                let request = serde_json::from_str(&request)?;
                 tx.execute("UPDATE jobs SET status='scheduling' WHERE id=?1", [id])?;
-                event(tx, id, "scheduling", &json!({}))?;
-                Ok(Some(Claimed { id, job, request }))
-            })?;
-        if claimed.is_some() {
+                changed = true;
+                let parsed = serde_json::from_str(&spec)
+                    .map_err(|error| ("spec", error))
+                    .and_then(|job| {
+                        let request = serde_json::from_str(&request)
+                            .map_err(|error| ("request", error))?;
+                        Ok((job, request))
+                    });
+                match parsed {
+                    Ok((job, request)) => {
+                        event(tx, id, "scheduling", &json!({}))?;
+                        return Ok((Some(Claimed { id, job, request }), changed));
+                    }
+                    Err((part, error)) => finish_in(
+                        tx,
+                        id,
+                        Err(anyhow::anyhow!(
+                            "this job was stored by another Buildpool version and its stored {part} no longer parses ({error}); submit it again"
+                        )),
+                        false,
+                    )?,
+                }
+            }
+        })?;
+        if changed {
             self.notify().notify_waiters();
         }
         Ok(claimed)
@@ -430,42 +494,13 @@ impl Database {
     }
 
     pub(crate) fn finish(&self, id: i64, result: Result<JobResult>, shutdown: bool) -> Result<()> {
-        self.transaction(|tx| {
-            let status: String =
-                tx.query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
-                    row.get(0)
-                })?;
-            let (status, result, error) = match status.as_str() {
-                "cancelling" => ("cancelled", None, None),
-                "scheduling" | "running" => match result {
-                    Ok(result) => (
-                        if result.exit_code == 0 {
-                            "succeeded"
-                        } else {
-                            "failed"
-                        },
-                        Some(serde_json::to_string(&result)?),
-                        None,
-                    ),
-                    Err(_) if shutdown => (
-                        "interrupted",
-                        None,
-                        Some("controller shutting down".to_owned()),
-                    ),
-                    Err(error) => ("failed", None, Some(format!("{error:#}"))),
-                },
-                _ => return Ok(()),
-            };
-            tx.execute(
-                "UPDATE jobs SET status=?1,result=?2,error=?3,finished_ms=?4 WHERE id=?5",
-                params![status, result, error, timestamp_ms(now_ms()), id],
-            )?;
-            event(tx, id, status, &json!({"error":error}))
-        })?;
+        self.transaction(|tx| finish_in(tx, id, result, shutdown))?;
         self.notify().notify_waiters();
         Ok(())
     }
 
+    /// The requests of queued and scheduling jobs that need AWS. A row whose stored request
+    /// no longer parses is skipped: `claim` fails it, so it must not break this call.
     pub(crate) fn pending(&self) -> Result<Vec<Request>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(
@@ -474,8 +509,9 @@ impl Database {
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             let mut requests = Vec::new();
             for row in rows {
-                let request: Request = serde_json::from_str(&row?)?;
-                if request.needs_aws() {
+                if let Ok(request) = serde_json::from_str::<Request>(&row?)
+                    && request.needs_aws()
+                {
                     requests.push(request);
                 }
             }
@@ -574,5 +610,89 @@ slots = 1"#;
         assert_eq!(db.cancel(two.id).unwrap().unwrap().status, "cancelled");
         assert_eq!(db.replace_config(1, CONFIG).unwrap().unwrap().version, 2);
         assert!(db.replace_config(1, CONFIG).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stored_job_that_no_longer_parses_fails_and_the_scheduler_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
+        let spec = Submission {
+            job: Job {
+                source: dir.path().into(),
+                container: ContainerSource::Image("alpine".into()),
+                argv: vec!["true".into()],
+                env: Default::default(),
+                exclude: vec![],
+                caches: Default::default(),
+                output: None,
+                fresh: false,
+            },
+            options: Default::default(),
+        };
+        let req = Request {
+            platform: "linux/amd64".into(),
+            provider: None,
+            spot: false,
+            submitted_ms: now_ms(),
+        };
+        let bad_spec = db.enqueue(&spec, &req).unwrap();
+        let bad_request = db.enqueue(&spec, &req).unwrap();
+        let good = db.enqueue(&spec, &req).unwrap();
+        db.transaction(|tx| {
+            tx.execute(
+                "UPDATE jobs SET spec='{\"job\":{}}' WHERE id=?1",
+                [bad_spec.id],
+            )?;
+            tx.execute("UPDATE jobs SET request='{}' WHERE id=?1", [bad_request.id])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.claim().unwrap().unwrap().id, good.id);
+        for (id, part) in [(bad_spec.id, "spec"), (bad_request.id, "request")] {
+            let failed = db.job(id).unwrap().unwrap();
+            assert_eq!(failed.status, "failed");
+            assert!(failed.error.unwrap().contains(&format!(
+                "its stored {part} no longer parses (missing field"
+            )),);
+            let events = db.changes(id, 0).unwrap();
+            assert_eq!(events.last().unwrap().kind, "failed");
+        }
+    }
+
+    #[test]
+    fn pending_skips_a_stored_job_that_no_longer_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
+        let spec = Submission {
+            job: Job {
+                source: dir.path().into(),
+                container: ContainerSource::Image("alpine".into()),
+                argv: vec!["true".into()],
+                env: Default::default(),
+                exclude: vec![],
+                caches: Default::default(),
+                output: None,
+                fresh: false,
+            },
+            options: Default::default(),
+        };
+        let req = Request {
+            platform: "linux/amd64".into(),
+            provider: None,
+            spot: false,
+            submitted_ms: now_ms(),
+        };
+        let bad = db.enqueue(&spec, &req).unwrap();
+        db.enqueue(&spec, &req).unwrap();
+        db.transaction(|tx| {
+            tx.execute("UPDATE jobs SET request='{}' WHERE id=?1", [bad.id])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            db.pending().unwrap().len(),
+            usize::from(req.needs_aws()),
+            "only the good job is listed"
+        );
     }
 }

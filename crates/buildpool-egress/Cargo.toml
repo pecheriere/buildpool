@@ -1,0 +1,38 @@
+[package]
+name = "buildpool-egress"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+# The same licence PR #1 sets for the workspace; main has no workspace licence field yet.
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["proxy"]
+# The proxy server and its binary. Without it the crate is only the token format and signer.
+proxy = ["dep:anyhow", "dep:clap", "dep:httparse", "dep:rustls", "dep:socket2", "dep:tokio"]
+
+[[bin]]
+name = "buildpool-egress"
+path = "src/main.rs"
+required-features = ["proxy"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+base64.workspace = true
+clap = { version = "4", features = ["derive"], optional = true }
+ed25519-dalek.workspace = true
+httparse = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = "1"
+sha2.workspace = true
+socket2 = { version = "0.6", optional = true, features = ["all"] }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The tests build a real TLS ClientHello, which needs a crypto provider; the proxy itself needs none.
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+
+[lints.clippy]
+# The proxy handles untrusted input: no panicking index or slice.
+indexing_slicing = "deny"

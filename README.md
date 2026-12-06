@@ -55,9 +55,9 @@ ORDER BY j.job_id DESC, a.number;
 
 ## AWS lifecycle
 
-`[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport.
+`[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport. Bootstrap each worker with `ops/worker/bootstrap.sh`, as EC2 user data. Reapply it only when the worker is idle and out of the controller config, because replacing the engine kills running jobs. A fleet's instances are replaced through the launch template, never reapplied in place. The engine listens only on the worker's loopback (`127.0.0.1:1234`).
 
-For direct Tailscale transport, set `tailscale_dns_suffix` to your MagicDNS domain and enroll each EC2 worker as `buildpool-<instance-id>`. Serve the Dagger port on the tailnet interface and restrict it to the submitter. The direct path uses the SDK for capacity and connects to Dagger without spawning the AWS CLI. Worker enrollment and tailnet access rules belong to the worker bootstrap.
+For direct Tailscale transport, set `tailscale_dns_suffix` to your MagicDNS domain and enroll each EC2 worker as `buildpool-<instance-id>`. Serve the loopback Dagger port with `tailscale serve`, restricted to the submitter: anyone the tailnet rules let reach it is root on the worker. The direct path uses the SDK for capacity and connects to Dagger without spawning the AWS CLI. Worker enrollment and tailnet access rules belong to the worker bootstrap.
 
 ```sh
 buildpool --config buildpool.toml manage
@@ -98,7 +98,7 @@ Foreman's own check and worker routing currently uses a separate build-box execu
 
 ## Rust client
 
-Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps the AWS SDK, Dagger SDK, and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature.
+Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps the AWS SDK, Dagger SDK, and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature. The client reaches only loopback HTTP unless the `tls` feature is on, which adds HTTPS through rustls; the CLI enables it.
 
 ## Development
 
@@ -121,3 +121,26 @@ Report vulnerabilities privately through [GitHub security advisories](https://gi
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+## Stable CLI releases
+
+A release ships the `buildpool` executable for Apple Silicon macOS and for x86-64
+and arm64 Linux. The same executable runs the controller with `buildpool serve`.
+
+Set the workspace version in `Cargo.toml` and update `Cargo.lock` in a PR. Once it
+merges, an agent on the maintainer's Mac can run `scripts/cut-release X.Y.Z` from
+a clean checkout at the tip of `origin/main`. The script uses the configured SSH
+signing key and GitHub credentials to sign and push the matching tag. A manual
+run of the Release Buildpool workflow on `main` exercises the build matrix without
+publishing.
+
+GitHub builds and smoke-tests every archive, attests the files and SHA-256
+manifest, and publishes the signed tag as a release. The Homebrew tap checks
+published releases on its hourly schedule and runs install tests before merging
+the formula update. Check the release workflow and the tap's
+[`bump` workflow](https://github.com/pecheriere/homebrew-tap/actions/workflows/bump.yml)
+before reporting the release as available via Brew. The tap can also run its
+bump immediately through the Actions UI or GitHub CLI.
+
+After the tap update merges, install with `brew install pecheriere/tap/buildpool`
+or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
