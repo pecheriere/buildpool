@@ -4,11 +4,11 @@
 
 The CLI is a client of the library. Placing a job takes a command, pinned environment, source, declared environment variables, expected platform and execution policy. A successful response carries an exit code, output streams, and optional artifacts. The CLI handles flags, local configuration, and terminal output. Cargo is one possible command. (owner's decision)
 
-**[call]** Use Dagger's Rust client library, `dagger-sdk`, inside the executor adapter and pin it to the engine version used in integration tests. Dagger manages its own build graph, file sync, and command cache. The library owns worker selection and can grow a native Linux executor for jobs that need kernel features such as Foreman's nested Bubblewrap. [Dagger client libraries](https://docs.dagger.io/reference/client-libraries/) · [Dagger Rust API](https://docs.rs/dagger-sdk/0.21.12/dagger_sdk/)
+**[call]** Use Dagger's Rust client library, `dagger-sdk`, inside the executor adapter and pin it to the engine version used in integration tests. Dagger manages its own build graph, file sync, and command cache. The library owns worker selection. Add execution capabilities as supported jobs require them. [Dagger client libraries](https://docs.dagger.io/reference/client-libraries/) · [Dagger Rust API](https://docs.rs/dagger-sdk/0.21.12/dagger_sdk/)
 
 ## Worker providers
 
-**[call]** A provider manages capacity. A worker advertises a stable identity, platform, execution capabilities, and a number of slots. An executor takes a job and a slot, runs it, and reports its result. For example, an AWS provider can launch an EC2 instance with one worker that advertises eight slots. A Mac provider can start a bounded Colima guest with one slot. The same executor can use a Dagger engine from either provider. Foreman's full isolation suite calls for its own Linux executor capability.
+**[call]** A provider manages capacity. A worker advertises a stable identity, platform, execution capabilities, and a number of slots. An executor takes a job and a slot, runs it, and reports its result. For example, an AWS provider can launch an EC2 instance with one worker that advertises eight slots. A Mac provider can start a bounded Colima guest with one slot. The same executor can use a Dagger engine from either provider.
 
 Buildpool accepts a configured inventory of existing engines. The AWS adapter also supports start, readiness, drain, and idle stop for a configured instance, plus scaling in configured Auto Scaling groups. AWS operations use the Rust SDK. SSM and direct Tailscale MagicDNS are selectable transports. The job path uses the same worker contract for either provider. [AWS SDK for Rust](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/welcome.html) · [Rust Auto Scaling examples](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/rust_auto-scaling_code_examples.html)
 
@@ -63,8 +63,12 @@ The repository stays local and private. Run Rust builds and tests on the dedicat
 
 Validate the existing execution behavior and the timing breakdown on the dedicated AWS box. For the single-box lifecycle, exercise wake from stopped, suppressing idle stop during an active job, and one clean idle stop. Before scaling the fleet, verify scale-out from zero, accounting for pending capacity, race-free scale-in, a simulated Spot interruption on retryable and non-retryable attempts, and stale completion rejection. Test hundreds of registered slots and concurrent claims against the coordinator. Mac runtime limits and parity require a separate Mac acceptance run when the owner authorizes one.
 
-## Foreman migration
+## Build, test, and CI migration
+
+The goal is to run all Foreman builds, tests, and CI jobs in Buildpool and offer the same language-agnostic interface to other projects. This includes replacing Foreman's remote build box and eventually the self-hosted GitHub Actions workers that run its CI. (owner's decision)
 
 Foreman's check router and worker broker choose which commands may leave the worktree host and how to fall back when remote execution fails. A Buildpool adapter should let those callers keep their policy while Buildpool owns transfer, worker selection, leases, execution, cancellation, and metrics. Use the controller client with the engine feature disabled.
 
-Before switching Foreman's broker, verify the replacement against its existing contract for worktree-relative working directories, live output, command exit status versus infrastructure failure, and cleanup on disconnect. The full test profile needs a Linux executor that supports nested Bubblewrap and a job-scoped PostgreSQL cluster. Keep the job's network and writable mounts scoped to the checked workload. Exercise those boundaries on the dedicated EC2 worker before moving automated checks to the new backend.
+Start with Dagger for Foreman's retained checks. Provision job dependencies such as PostgreSQL in the test environment. Keep tests of supported Foreman behavior, including sandboxing for commands Foreman still launches itself. Retire tests specific to the old build-box scripts and runner infrastructure when those implementations are removed. Cover the replacement's filesystem and network isolation, cancellation, and cache separation in Buildpool. Add a nested-sandbox capability when a supported workload requires it.
+
+Before switching Foreman's broker, verify its worktree-relative working directories, live output, distinction between command exits and infrastructure failures, and cleanup on disconnect on the dedicated EC2 worker. For CI, have a GitHub integration submit the checks for a specific commit and report their results to GitHub. Carry over the project's required checks and scheduled suites before retiring the self-hosted runners.
