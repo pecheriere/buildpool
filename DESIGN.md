@@ -59,7 +59,7 @@ Show time to a ready worker within queue wait if it overlaps. Measure each durat
 
 ## Validation
 
-The repository stays local and private. Run Rust builds and tests on the dedicated EC2 test box. (owner's decision)
+The repository is public (owner's decision, 2026-12-06), so it holds no private infrastructure details. Run Rust builds and tests on the dedicated EC2 test box that the uncommitted `AGENTS.local.md` names. (owner's decision)
 
 Validate the existing execution behavior and the timing breakdown on the dedicated AWS box. For the single-box lifecycle, exercise wake from stopped, suppressing idle stop during an active job, and one clean idle stop. Before scaling the fleet, verify scale-out from zero, accounting for pending capacity, race-free scale-in, a simulated Spot interruption on retryable and non-retryable attempts, and stale completion rejection. Test hundreds of registered slots and concurrent claims against the coordinator. Mac runtime limits and parity require a separate Mac acceptance run when the owner authorizes one.
 

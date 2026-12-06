@@ -2,3 +2,4 @@
 /buildpool.toml
 /.buildpool-state/
 /.buildpool-out/
+/AGENTS.local.md
