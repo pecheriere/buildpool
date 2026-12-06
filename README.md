@@ -105,3 +105,26 @@ Use `buildpool::controller::Client` with a Buildpool dependency that sets `defau
 Build and test this workspace on the dedicated AWS test instance. Use the pinned Dagger v0.21.12 client and engine for the initial adapter. Run `cargo test --workspace --locked` and `cargo build --workspace --locked` there. The job command accepts any language or tool supported by the selected image.
 
 See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.md](AGENTS.md) for repository and verification instructions.
+
+## Stable CLI releases
+
+A release ships the `buildpool` executable for Apple Silicon macOS and for x86-64
+and arm64 Linux. The same executable runs the controller with `buildpool serve`.
+
+Set the workspace version in `Cargo.toml` and update `Cargo.lock` in a PR. Once it
+merges, an agent on the maintainer's Mac can run `scripts/cut-release X.Y.Z` from
+a clean checkout at the tip of `origin/main`. The script uses the configured SSH
+signing key and GitHub credentials to sign and push the matching tag. A manual
+run of the Release Buildpool workflow on `main` exercises the build matrix without
+publishing.
+
+GitHub builds and smoke-tests every archive, attests the files and SHA-256
+manifest, and publishes the signed tag as a release. The Homebrew tap checks
+published releases on its hourly schedule and runs install tests before merging
+the formula update. Check the release workflow and the tap's
+[`bump` workflow](https://github.com/pecheriere/homebrew-tap/actions/workflows/bump.yml)
+before reporting the release as available via Brew. The tap can also run its
+bump immediately through the Actions UI or GitHub CLI.
+
+After the tap update merges, install with `brew install pecheriere/tap/buildpool`
+or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
