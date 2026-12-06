@@ -10,6 +10,7 @@ on:
       - .github/workflows/release.yml
       - .github/release-signers
       - scripts/cut-release
+      - scripts/verify-release-tag
       - scripts/crate-registry-status.py
       - scripts/test_crate_registry_status.py
       - Cargo.toml
@@ -24,7 +25,7 @@ permissions:
 
 concurrency:
   group: buildpool-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUSTUP_TOOLCHAIN: "1.99.1"
@@ -55,14 +56,8 @@ jobs:
           fi
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             [ "$GITHUB_REF_NAME" = "v$version" ]
-            tag_object=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{tag}")
-            [ "$(git rev-parse "$tag_object^{commit}")" = "$(git rev-parse HEAD)" ]
-            signed_name=$(git cat-file tag "$tag_object" | sed -n '1,/^$/!d; s/^tag //p')
-            signed_type=$(git cat-file tag "$tag_object" | sed -n '1,/^$/!d; s/^type //p')
-            [ "$signed_name" = "$GITHUB_REF_NAME" ]
-            [ "$signed_type" = commit ]
+            tag_object=$(scripts/verify-release-tag "$GITHUB_REF_NAME" "$(git rev-parse HEAD)" "$PWD/.github/release-signers")
             git merge-base --is-ancestor HEAD refs/remotes/origin/main
-            git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$PWD/.github/release-signers" verify-tag "$tag_object"
             echo "tag_object=$tag_object" >> "$GITHUB_OUTPUT"
           elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             [ "$GITHUB_REF" = refs/heads/main ]

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Print the verified annotated tag object for the release commit.
+set -euo pipefail
+
+if [ "$#" != 3 ]; then
+  echo "usage: scripts/verify-release-tag TAG COMMIT SIGNERS" >&2
+  exit 2
+fi
+
+tag=$1
+commit=$2
+signers=$3
+tag_object=$(git rev-parse --verify "refs/tags/$tag^{tag}")
+headers=$(git cat-file tag "$tag_object")
+signed_name=$(printf '%s\n' "$headers" | sed -n '1,/^$/!d; s/^tag //p')
+signed_type=$(printf '%s\n' "$headers" | sed -n '1,/^$/!d; s/^type //p')
+if [ "$signed_name" != "$tag" ] || [ "$signed_type" != commit ] ||
+   [ "$(git rev-parse "$tag_object^{commit}")" != "$commit" ]; then
+  echo "the signed tag must name $tag and point directly at $commit" >&2
+  exit 1
+fi
+git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$signers" verify-tag "$tag_object"
+printf '%s\n' "$tag_object"
