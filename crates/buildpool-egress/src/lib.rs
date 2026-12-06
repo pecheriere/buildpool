@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey};
+use ed25519_dalek::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePublicKey};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,7 +23,7 @@ pub mod proxy;
 #[cfg(feature = "proxy")]
 mod caps {
     use std::collections::HashMap;
-    use std::net::IpAddr;
+    use std::net::{IpAddr, Ipv6Addr};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::{Duration, Instant};
@@ -33,18 +33,37 @@ mod caps {
 
     /// Idle time before the kernel probes a silent connection, so a vanished peer is noticed.
     const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+    /// Time between probes once the connection has been idle that long.
+    const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+    /// Unanswered probes before the kernel drops the connection: a dead peer goes in about 90 s.
+    const KEEPALIVE_RETRIES: u32 = 3;
     /// At most one log line per cap in this interval, so a flood cannot fill the disk.
     const REFUSAL_LOG_INTERVAL_MS: u64 = 10_000;
 
     /// Turns on TCP keepalive so a peer that vanished without a FIN does not hold a slot for ever.
     pub(crate) fn enable_keepalive(stream: &TcpStream) {
-        let keepalive = TcpKeepalive::new().with_time(KEEPALIVE_IDLE);
+        let keepalive = TcpKeepalive::new()
+            .with_time(KEEPALIVE_IDLE)
+            .with_interval(KEEPALIVE_INTERVAL)
+            .with_retries(KEEPALIVE_RETRIES);
         if let Err(error) = SockRef::from(stream).set_tcp_keepalive(&keepalive) {
             eprintln!("buildpool-egress: keepalive not set: {}", error.kind());
         }
     }
 
-    /// Open connections per peer address.
+    /// The key a peer is counted under: an IPv4 address in full, an IPv6 address by its /64 prefix,
+    /// since one host usually holds a whole /64 and could otherwise dodge the cap by rotating
+    /// addresses. An IPv4-mapped IPv6 address counts as the IPv4 address.
+    pub(crate) fn peer_key(ip: IpAddr) -> IpAddr {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(
+                u128::from(v6) & 0xffff_ffff_ffff_ffff_0000_0000_0000_0000,
+            )),
+        }
+    }
+
+    /// Open connections per peer key (see [`peer_key`]).
     #[derive(Default)]
     pub(crate) struct PeerCounts(Mutex<HashMap<IpAddr, usize>>);
 
@@ -109,6 +128,58 @@ mod caps {
             self.last
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
+        }
+    }
+}
+
+/// Reading the TLS ClientHello a tunnel starts with, kept out of `proxy.rs` to hold that file under
+/// its size limit.
+#[cfg(feature = "proxy")]
+mod hello {
+    use rustls::server::Acceptor;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    /// A TLS record holds at most 16 KiB, so a ClientHello never needs more.
+    const HELLO_LIMIT: usize = 20 * 1024;
+
+    /// Reads the ClientHello through rustls' [`Acceptor`] and returns every byte read, to forward
+    /// unchanged, with the server name the hello carries.
+    pub(crate) async fn read_client_hello(
+        client: &mut TcpStream,
+        early: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<String>), &'static str> {
+        let mut acceptor = Acceptor::default();
+        let mut seen = Vec::new();
+        let mut chunk = early;
+        chunk.reserve(4096);
+        loop {
+            if chunk.is_empty() {
+                let read = client.read_buf(&mut chunk).await;
+                if read.map_err(|_| "client closed before the client hello")? == 0 {
+                    return Err("client closed before the client hello");
+                }
+            }
+            seen.extend_from_slice(&chunk);
+            if seen.len() > HELLO_LIMIT {
+                return Err("client hello too large");
+            }
+            let mut reader = chunk.as_slice();
+            while !reader.is_empty() {
+                match acceptor.read_tls(&mut reader) {
+                    Ok(read) if read > 0 => {}
+                    _ => return Err("client hello not accepted"),
+                }
+            }
+            chunk.clear();
+            match acceptor.accept() {
+                Ok(Some(accepted)) => {
+                    let name = accepted.client_hello().server_name().map(str::to_owned);
+                    return Ok((seen, name));
+                }
+                Ok(None) => {}
+                Err(_) => return Err("not a TLS client hello"),
+            }
         }
     }
 }
@@ -191,10 +262,18 @@ pub fn verify(token: &str, key: &VerifyingKey, now: u64) -> Result<Claims, Token
     Ok(claims)
 }
 
-/// The hex SHA-256 of the public key's 32 bytes: what `GET /attest` answers.
+/// The lowercase hex SHA-256 of the public key's SPKI DER: what `GET /attest` answers.
+/// `openssl pkey -pubin -in pub.pem -outform DER | sha256sum` reproduces it from the PEM.
+///
+/// # Panics
+///
+/// Never in practice: an Ed25519 public key always encodes to DER.
 #[must_use]
 pub fn fingerprint(key: &VerifyingKey) -> String {
-    Sha256::digest(key.as_bytes())
+    let der = key
+        .to_public_key_der()
+        .expect("an Ed25519 public key encodes to DER");
+    Sha256::digest(der.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -319,6 +398,22 @@ mod tests {
         ] {
             assert!(is_global(text.parse().unwrap()), "{text} must be global");
         }
+    }
+
+    #[cfg(feature = "proxy")]
+    #[test]
+    fn peers_are_keyed_by_address_or_ipv6_64_prefix() {
+        use caps::peer_key;
+        let key = |text: &str| peer_key(text.parse().unwrap());
+        assert_eq!(key("203.0.113.7"), "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert_ne!(key("203.0.113.7"), key("203.0.113.8"));
+        assert_eq!(key("::ffff:203.0.113.7"), key("203.0.113.7"));
+        assert_eq!(key("2001:db8:1:2::1"), key("2001:db8:1:2:ffff::9"));
+        assert_eq!(
+            key("2001:db8:1:2::1"),
+            "2001:db8:1:2::".parse::<IpAddr>().unwrap()
+        );
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
     }
 
     fn test_key() -> SigningKey {

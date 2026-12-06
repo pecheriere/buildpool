@@ -13,20 +13,18 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::VerifyingKey;
-use rustls::server::Acceptor;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 
-use crate::caps::{PeerCounts, RefusalLog, enable_keepalive};
+use crate::caps::{PeerCounts, RefusalLog, enable_keepalive, peer_key};
+use crate::hello::read_client_hello;
 use crate::{Claims, fingerprint, is_global, verify};
 
 /// The largest request head the proxy reads.
 const HEAD_LIMIT: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
-/// A TLS record holds at most 16 KiB, so a ClientHello never needs more.
-const HELLO_LIMIT: usize = 20 * 1024;
 /// Addresses tried per tunnel, in the resolver's order.
 const MAX_ADDRESSES: usize = 4;
 /// The only user name a `Proxy-Authorization` may carry; the password is the token.
@@ -182,11 +180,11 @@ impl<R: Resolve, C: Connect> Proxy<R, C> {
                     continue;
                 }
             };
-            let ip = peer.ip().to_canonical();
-            let Some(peer_guard) = peers.enter(ip, self.limits.max_per_peer) else {
+            let key = peer_key(peer.ip());
+            let Some(peer_guard) = peers.enter(key, self.limits.max_per_peer) else {
                 if peer_log.due() {
                     eprintln!(
-                        "buildpool-egress: refused a connection: {ip} has {} open",
+                        "buildpool-egress: refused a connection: {key} has {} open",
                         self.limits.max_per_peer
                     );
                 }
@@ -407,46 +405,6 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, Reject> {
     }
 }
 
-/// Reads the ClientHello through rustls' [`Acceptor`] and returns every byte read, to forward
-/// unchanged, with the server name the hello carries.
-async fn read_client_hello(
-    client: &mut TcpStream,
-    early: Vec<u8>,
-) -> Result<(Vec<u8>, Option<String>), &'static str> {
-    let mut acceptor = Acceptor::default();
-    let mut seen = Vec::new();
-    let mut chunk = early;
-    chunk.reserve(4096);
-    loop {
-        if chunk.is_empty() {
-            let read = client.read_buf(&mut chunk).await;
-            if read.map_err(|_| "client closed before the client hello")? == 0 {
-                return Err("client closed before the client hello");
-            }
-        }
-        seen.extend_from_slice(&chunk);
-        if seen.len() > HELLO_LIMIT {
-            return Err("client hello too large");
-        }
-        let mut reader = chunk.as_slice();
-        while !reader.is_empty() {
-            match acceptor.read_tls(&mut reader) {
-                Ok(read) if read > 0 => {}
-                _ => return Err("client hello not accepted"),
-            }
-        }
-        chunk.clear();
-        match acceptor.accept() {
-            Ok(Some(accepted)) => {
-                let name = accepted.client_hello().server_name().map(str::to_owned);
-                return Ok((seen, name));
-            }
-            Ok(None) => {}
-            Err(_) => return Err("not a TLS client hello"),
-        }
-    }
-}
-
 /// Writes a complete response and closes. A failed write only means the client is gone.
 async fn respond(client: &mut TcpStream, status: u16, reason: &str, body: &str) {
     let challenge = if status == 407 {
@@ -472,6 +430,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, ClientConnection, RootCertStore};
+    use sha2::{Digest, Sha256};
 
     use super::*;
     use crate::{sign, unix_now};
@@ -863,6 +822,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_connection_over_the_total_cap_is_refused() {
+        let limits = Limits {
+            max_connections: 1,
+            ..Limits::default()
+        };
+        let harness = start_with(&[], limits, unix_now).await;
+        let _first = TcpStream::connect(harness.proxy).await.unwrap();
+        let mut second = TcpStream::connect(harness.proxy).await.unwrap();
+        let mut answer = Vec::new();
+        timeout(WAIT, second.read_to_end(&mut answer))
+            .await
+            .expect("the proxy closed the second connection")
+            .unwrap();
+        assert!(answer.is_empty(), "closed unanswered");
+    }
+
+    #[tokio::test]
+    async fn a_slot_is_reusable_after_its_tunnel_closes() {
+        let limits = Limits {
+            max_connections: 1,
+            ..Limits::default()
+        };
+        let harness = start_with(&[], limits, unix_now).await;
+        let token = harness.token(&["example.com"]);
+        drop(harness.tunnel("example.com", &token).await);
+        // The proxy frees the slot when it sees the close, so retry until it has: a refused
+        // connection is closed unanswered.
+        let head = connect_head("example.com:443", Some(&basic(&token)));
+        let admitted = timeout(WAIT, async {
+            loop {
+                let mut stream = TcpStream::connect(harness.proxy).await.unwrap();
+                stream.write_all(head.as_bytes()).await.unwrap();
+                let mut answer = vec![0; CONNECT_OK.len()];
+                if stream.read_exact(&mut answer).await.is_ok() {
+                    return answer;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the freed slot admitted a new tunnel");
+        assert_eq!(admitted, CONNECT_OK);
+    }
+
+    #[tokio::test]
     async fn a_tunnel_closes_when_its_token_expires() {
         let harness = start_with(&[], Limits::default(), clock_50_ms_before_1001).await;
         let token = harness.token_expiring(&["example.com"], 1001);
@@ -900,9 +904,15 @@ mod tests {
         stream.read_to_end(&mut answer).await.unwrap();
         let text = String::from_utf8(answer).unwrap();
         assert!(text.starts_with("HTTP/1.1 200 "), "{text}");
-        assert_eq!(
-            text.rsplit("\r\n\r\n").next().unwrap(),
-            fingerprint(&harness.key.verifying_key())
-        );
+        // The SPKI DER of an Ed25519 key, built by hand: the fixed 12-byte header, then the key.
+        let mut der = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        der.extend_from_slice(harness.key.verifying_key().as_bytes());
+        let expected: String = Sha256::digest(&der)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        assert_eq!(text.rsplit("\r\n\r\n").next().unwrap(), expected);
     }
 }
