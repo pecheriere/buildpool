@@ -8,6 +8,8 @@ mod config;
 pub mod controller;
 #[cfg(feature = "engine")]
 mod dagger;
+#[cfg(feature = "egress-token")]
+pub mod egress_token;
 #[cfg(feature = "engine")]
 mod engine;
 #[cfg(feature = "engine")]

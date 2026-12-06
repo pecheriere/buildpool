@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = ["proxy"]
-# The proxy server and its binary. Without it the crate is only the token format and signer.
+# The proxy server and its binary. Without it the crate re-exports the token codec.
 proxy = ["dep:anyhow", "dep:clap", "dep:httparse", "dep:rustls", "dep:socket2", "dep:tokio"]
 
 [[bin]]
@@ -19,19 +19,18 @@ required-features = ["proxy"]
 [dependencies]
 anyhow = { workspace = true, optional = true }
 base64.workspace = true
+buildpool = { path = "../buildpool", default-features = false, features = ["egress-token"] }
 clap = { version = "4", features = ["derive"], optional = true }
 ed25519-dalek.workspace = true
 httparse = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
-serde.workspace = true
-serde_json = "1"
-sha2.workspace = true
 socket2 = { version = "0.6", optional = true, features = ["all"] }
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The tests build a real TLS ClientHello, which needs a crypto provider; the proxy itself needs none.
 rustls = { workspace = true, features = ["aws_lc_rs"] }
+sha2.workspace = true
 
 [lints.clippy]
 # The proxy handles untrusted input: no panicking index or slice.
