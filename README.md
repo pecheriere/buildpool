@@ -55,9 +55,9 @@ ORDER BY j.job_id DESC, a.number;
 
 ## AWS lifecycle
 
-`[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport.
+`[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport. Bootstrap each worker with `ops/worker/bootstrap.sh`, as EC2 user data. Reapply it only when the worker is idle and out of the controller config, because replacing the engine kills running jobs. A fleet's instances are replaced through the launch template, never reapplied in place. The engine listens only on the worker's loopback (`127.0.0.1:1234`).
 
-For direct Tailscale transport, set `tailscale_dns_suffix` to your MagicDNS domain and enroll each EC2 worker as `buildpool-<instance-id>`. Serve the Dagger port on the tailnet interface and restrict it to the submitter. The direct path uses the SDK for capacity and connects to Dagger without spawning the AWS CLI. Worker enrollment and tailnet access rules belong to the worker bootstrap.
+For direct Tailscale transport, set `tailscale_dns_suffix` to your MagicDNS domain and enroll each EC2 worker as `buildpool-<instance-id>`. Serve the loopback Dagger port with `tailscale serve`, restricted to the submitter: anyone the tailnet rules let reach it is root on the worker. The direct path uses the SDK for capacity and connects to Dagger without spawning the AWS CLI. Worker enrollment and tailnet access rules belong to the worker bootstrap.
 
 ```sh
 buildpool --config buildpool.toml manage
