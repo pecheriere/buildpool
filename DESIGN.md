@@ -12,6 +12,10 @@ The CLI is a client of the library. Placing a job takes a command, pinned enviro
 
 Buildpool accepts a configured inventory of existing engines. The AWS adapter also supports start, readiness, drain, and idle stop for a configured instance, plus scaling in configured Auto Scaling groups. AWS operations use the Rust SDK. SSM and direct Tailscale MagicDNS are selectable transports. The job path uses the same worker contract for either provider. [AWS SDK for Rust](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/welcome.html) · [Rust Auto Scaling examples](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/rust_auto-scaling_code_examples.html)
 
+### Job isolation on workers
+
+**[call]** The worker bootstrap (`ops/worker/bootstrap.sh`) runs the engine in the host network namespace, listening only on `127.0.0.1:1234`, and loads an nftables table before Docker starts. From a job, the engine API and the worker's own services are never reachable, and rejected connections fail at once with "No route to host". The instance metadata address is rejected too, on top of `HttpTokens=required` and a hop limit of 1. So are the tailnet, `100.64.0.0/10` and the private ranges other than the job network. If the table does not load, Docker and the engine do not start. Jobs keep their internet access for now. Engine-side fetches (image pulls and a Dockerfile's `ADD <url>`) run in the host namespace, outside these rules, and can reach the worker's loopback, the VPC, the tailnet and a metadata `GET`; only an authenticated submitter chooses those URLs. Full deny-all and the host allowlist follow, as set out in `docs/plans/2026-12-06-job-network-isolation.md`.
+
 ## First available slot
 
 **[call]** First available means the first *ready, compatible* slot that the scheduler can claim. A stopped instance contributes no ready slots. A worker with the wrong architecture or missing execution capability cannot take the job. If all compatible slots are busy, the submission waits for a slot until its queue deadline.
