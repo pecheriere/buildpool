@@ -514,7 +514,10 @@ slots = 1"#;
         let server = tokio::spawn(async move {
             axum::serve(listener, router(state)).await.unwrap();
         });
-        let response = reqwest::Client::new()
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .request(method, format!("http://{address}{path}"))
             .bearer_auth(TOKEN)
             .header("content-type", "application/json")
