@@ -4,23 +4,42 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+default = ["engine"]
+engine = [
+    "dep:aws-config",
+    "dep:aws-sdk-autoscaling",
+    "dep:aws-sdk-ec2",
+    "dep:aws-sdk-sqs",
+    "dep:axum",
+    "dep:dagger-sdk",
+    "dep:futures",
+    "dep:libc",
+    "dep:rusqlite",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:tempfile",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+
 [dependencies]
 anyhow.workspace = true
-aws-config = { version = "1", features = ["credentials-login"] }
-aws-sdk-autoscaling = "1"
-aws-sdk-ec2 = "1"
-aws-sdk-sqs = "1"
-axum = "0.8"
-dagger-sdk = "=0.21.12"
-futures = "0.3"
-libc = "0.2"
+aws-config = { version = "1", features = ["credentials-login"], optional = true }
+aws-sdk-autoscaling = { version = "1", optional = true }
+aws-sdk-ec2 = { version = "1", optional = true }
+aws-sdk-sqs = { version = "1", optional = true }
+axum = { version = "0.8", optional = true }
+dagger-sdk = { version = "=0.21.12", optional = true }
+futures = { version = "0.3", optional = true }
+libc = { version = "0.2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"], optional = true }
 serde.workspace = true
 serde_json = "1"
-sha2 = "0.10"
-subtle = "2"
-tempfile = "3"
-tokio.workspace = true
-tokio-util = { version = "0.7", features = ["rt"] }
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+tempfile = { version = "3", optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { version = "0.7", features = ["rt"], optional = true }
 toml = "0.9"

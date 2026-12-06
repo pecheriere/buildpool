@@ -96,6 +96,10 @@ A Foreman checkout can be submitted to Buildpool using the CLI or the Rust contr
 
 Foreman's own check and worker routing uses a separate build-box executor. Migrating it requires carrying over its cancellation and result handling and preserving isolation for worktree commands. The full Foreman sandbox suite has been verified directly on the native Linux test worker, with PostgreSQL 18 and Bubblewrap.
 
+## Rust client
+
+Use `buildpool::controller::Client` with a Buildpool dependency that sets `default-features = false` when the application only calls the controller API. This keeps the AWS SDK, Dagger SDK, and SQLite out of the application's dependency graph. The Buildpool CLI and applications embedding the scheduler use the default `engine` feature.
+
 ## Development
 
 Build and test this workspace on the dedicated AWS test instance. Use the pinned Dagger v0.21.12 client and engine for the initial adapter. Run `cargo test --workspace --locked` and `cargo build --workspace --locked` there. The job command accepts any language or tool supported by the selected image.

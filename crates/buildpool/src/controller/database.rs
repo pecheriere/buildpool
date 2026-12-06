@@ -1,11 +1,11 @@
+use super::{ControllerConfig, JobEvent, JobView, Submission};
 use crate::{
-    Attempt, Config, Job, JobResult, RunOptions,
+    Attempt, Config, JobResult,
     queue::{Request, now_ms},
     slots,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -14,51 +14,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Submission {
-    pub job: Job,
-    #[serde(default)]
-    pub options: RunOptions,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct JobView {
-    pub id: i64,
-    pub status: String,
-    pub config_version: i64,
-    pub submitted_ms: i64,
-    pub started_ms: Option<i64>,
-    pub finished_ms: Option<i64>,
-    pub worker: Option<String>,
-    pub slot: Option<u16>,
-    pub error: Option<String>,
-}
-
-impl JobView {
-    pub fn is_terminal(&self) -> bool {
-        matches!(
-            self.status.as_str(),
-            "succeeded" | "failed" | "cancelled" | "interrupted"
-        )
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct JobEvent {
-    pub id: i64,
-    pub at_ms: i64,
-    pub kind: String,
-    pub data: Value,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ControllerConfig {
-    pub version: i64,
-    pub toml: String,
-}
 
 pub(crate) struct Claimed {
     pub id: i64,
@@ -574,7 +529,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ContainerSource;
+    use crate::{ContainerSource, Job};
 
     const CONFIG: &str = r#"default_platform = "linux/amd64"
 [[workers]]

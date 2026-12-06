@@ -1,6 +1,8 @@
 use crate::{Market, Provider};
+#[cfg(feature = "engine")]
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "engine")]
 use std::{fs, path::Path};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -68,6 +70,7 @@ pub struct Stats {
     pub total: Percentiles,
 }
 
+#[cfg(feature = "engine")]
 pub(crate) fn append(root: &Path, attempt: &Attempt) -> Result<()> {
     let directory = root.join("history");
     fs::create_dir_all(&directory)?;
@@ -77,6 +80,7 @@ pub(crate) fn append(root: &Path, attempt: &Attempt) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "engine")]
 pub(crate) fn attempts(root: &Path, since_ms: u64) -> Result<Vec<Attempt>> {
     let entries = match fs::read_dir(root.join("history")) {
         Ok(entries) => entries,
@@ -102,6 +106,7 @@ pub(crate) fn attempts(root: &Path, since_ms: u64) -> Result<Vec<Attempt>> {
     Ok(attempts)
 }
 
+#[cfg(feature = "engine")]
 fn percentiles(values: impl Iterator<Item = u64>) -> Percentiles {
     let mut values: Vec<u64> = values.collect();
     values.sort_unstable();
@@ -117,6 +122,7 @@ fn percentiles(values: impl Iterator<Item = u64>) -> Percentiles {
     }
 }
 
+#[cfg(feature = "engine")]
 impl Stats {
     pub(crate) fn from_attempts(attempts: &[Attempt]) -> Self {
         Self {

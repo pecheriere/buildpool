@@ -62,3 +62,9 @@ Show time to a ready worker within queue wait if it overlaps. Measure each durat
 The repository stays local and private. Run Rust builds and tests on the dedicated EC2 test box. (owner's decision)
 
 Validate the existing execution behavior and the timing breakdown on the dedicated AWS box. For the single-box lifecycle, exercise wake from stopped, suppressing idle stop during an active job, and one clean idle stop. Before scaling the fleet, verify scale-out from zero, accounting for pending capacity, race-free scale-in, a simulated Spot interruption on retryable and non-retryable attempts, and stale completion rejection. Test hundreds of registered slots and concurrent claims against the coordinator. Mac runtime limits and parity require a separate Mac acceptance run when the owner authorizes one.
+
+## Foreman migration
+
+Foreman's check router and worker broker choose which commands may leave the worktree host and how to fall back when remote execution fails. A Buildpool adapter should let those callers keep their policy while Buildpool owns transfer, worker selection, leases, execution, cancellation, and metrics. Use the controller client with the engine feature disabled.
+
+Before switching Foreman's broker, verify the replacement against its existing contract for worktree-relative working directories, live output, command exit status versus infrastructure failure, and cleanup on disconnect. The full test profile needs a Linux executor that supports nested Bubblewrap and a job-scoped PostgreSQL cluster. Keep the job's network and writable mounts scoped to the checked workload. Exercise those boundaries on the dedicated EC2 worker before moving automated checks to the new backend.

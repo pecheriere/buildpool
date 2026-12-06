@@ -1,0 +1,472 @@
+use super::{ControllerConfig, Database, JobEvent, JobView, Submission, database::Claimed};
+use crate::{Attempt, ContainerSource, JobResult, Pool, Stats, config::Config, queue::Ticket};
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, Request, State},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    middleware::{self, Next},
+    response::{
+        IntoResponse, Response, Sse,
+        sse::{Event, KeepAlive},
+    },
+    routing::get,
+};
+use futures::{
+    Stream, StreamExt,
+    stream::{self, FuturesUnordered},
+};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, VecDeque},
+    convert::Infallible,
+    net::SocketAddr,
+    num::NonZeroUsize,
+    path::{Path as FsPath, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
+
+pub struct ServeOptions {
+    pub address: SocketAddr,
+    pub database: PathBuf,
+    pub workspace_root: PathBuf,
+    pub initial_config: String,
+    pub dagger: PathBuf,
+    pub token: String,
+    pub max_in_flight: NonZeroUsize,
+}
+
+struct StateData {
+    database: Database,
+    root: PathBuf,
+    dagger: PathBuf,
+    pool: RwLock<Arc<Pool>>,
+    token: String,
+    shutdown: CancellationToken,
+    active: Mutex<HashMap<i64, CancellationToken>>,
+}
+
+type App = Arc<StateData>;
+
+pub async fn serve(options: ServeOptions) -> Result<()> {
+    ensure!(
+        options.address.ip().is_loopback(),
+        "controller must bind to a loopback address"
+    );
+    ensure!(
+        options.token.len() >= 24 && options.token.bytes().all(|byte| byte.is_ascii_graphic()),
+        "BUILDPOOL_API_TOKEN must contain at least 24 printable non-whitespace characters"
+    );
+    let root = options
+        .workspace_root
+        .canonicalize()
+        .context("resolving controller workspace root")?;
+    ensure!(
+        root.is_dir(),
+        "controller workspace root must be a directory"
+    );
+    let listener = tokio::net::TcpListener::bind(options.address).await?;
+    let address = listener.local_addr()?;
+    let database = Database::open(&options.database, &options.initial_config)?;
+    let config = Config::parse(&database.config()?.toml)?;
+    let state = Arc::new(StateData {
+        pool: RwLock::new(Arc::new(Pool::managed(
+            config,
+            database.clone(),
+            options.dagger.clone(),
+        ))),
+        database,
+        root,
+        dagger: options.dagger,
+        token: options.token,
+        shutdown: CancellationToken::new(),
+        active: Mutex::new(HashMap::new()),
+    });
+    let router = Router::new()
+        .route("/v1/jobs", get(list_jobs).post(submit))
+        .route("/v1/jobs/{id}", get(get_job).delete(cancel))
+        .route("/v1/jobs/{id}/result", get(get_result))
+        .route("/v1/jobs/{id}/events", get(events))
+        .route("/v1/jobs/{id}/attempts", get(attempts))
+        .route("/v1/stats", get(stats))
+        .route("/v1/config", get(get_config).put(put_config))
+        .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .with_state(state.clone());
+
+    let signal = tokio::spawn({
+        let stop = state.shutdown.clone();
+        async move {
+            if let Err(error) = wait_signal().await {
+                eprintln!("buildpool: controller signal error: {error:#}");
+            }
+            stop.cancel();
+        }
+    });
+    let scheduler = async {
+        let result = schedule(state.clone(), options.max_in_flight.get()).await;
+        state.shutdown.cancel();
+        result
+    };
+    let http = async {
+        let result = axum::serve(listener, router)
+            .with_graceful_shutdown(state.shutdown.clone().cancelled_owned())
+            .await;
+        state.shutdown.cancel();
+        result
+    };
+    eprintln!("buildpool: controller listening on {address}");
+    let (http, scheduler, ()) = tokio::join!(http, scheduler, reconcile(state.clone()));
+    signal.abort();
+    scheduler?;
+    http?;
+    Ok(())
+}
+
+async fn wait_signal() -> Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result?,
+        _ = terminate.recv() => {}
+    }
+    Ok(())
+}
+
+async fn authorize(State(state): State<App>, request: Request, next: Next) -> Response {
+    let accepted = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes())));
+    if accepted {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+            Json(serde_json::json!({"error":"controller authentication required"})),
+        )
+            .into_response()
+    }
+}
+
+struct ApiError(StatusCode, String);
+type ApiResult<T> = std::result::Result<T, ApiError>;
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({"error": self.1}))).into_response()
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        eprintln!("buildpool: controller error: {error:#}");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "controller operation failed".into(),
+        )
+    }
+}
+
+fn invalid(error: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, format!("{error:#}"))
+}
+fn not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "job not found".into())
+}
+
+fn scoped(root: &FsPath, path: &FsPath) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        root.join(path)
+    };
+    let resolved = absolute
+        .canonicalize()
+        .with_context(|| format!("resolving {}", absolute.display()))?;
+    ensure!(
+        resolved.starts_with(root),
+        "{} is outside the controller workspace root",
+        resolved.display()
+    );
+    Ok(resolved)
+}
+
+fn prepare(state: &StateData, pool: &Pool, submission: &mut Submission) -> Result<()> {
+    submission.job.source = scoped(&state.root, &submission.job.source)?;
+    if let ContainerSource::DockerContext(path) = &mut submission.job.container {
+        *path = scoped(&state.root, path)?;
+    }
+    if let Some(output) = &mut submission.job.output {
+        let parent = output
+            .destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| FsPath::new("."));
+        let parent = scoped(&state.root, parent)?;
+        output.destination = parent.join(
+            output
+                .destination
+                .file_name()
+                .context("output file name is required")?,
+        );
+        ensure!(
+            !state
+                .database
+                .internal_paths()
+                .contains(&output.destination),
+            "output destination is reserved for controller state"
+        );
+    }
+    pool.prepare(&mut submission.job, &submission.options)
+}
+
+async fn submit(
+    State(state): State<App>,
+    Json(mut spec): Json<Submission>,
+) -> ApiResult<(StatusCode, Json<JobView>)> {
+    let pool = state.pool.read().await;
+    prepare(&state, &pool, &mut spec).map_err(invalid)?;
+    let request = pool.request(&spec.options);
+    let job = state.database.enqueue(&spec, &request)?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+#[derive(Deserialize)]
+struct List {
+    before: Option<i64>,
+    limit: Option<u32>,
+}
+
+async fn list_jobs(
+    State(state): State<App>,
+    Query(query): Query<List>,
+) -> ApiResult<Json<Vec<JobView>>> {
+    Ok(Json(state.database.list(
+        query.before,
+        query.limit.unwrap_or(100).clamp(1, 1000),
+    )?))
+}
+
+async fn get_job(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobView>> {
+    Ok(Json(state.database.job(id)?.ok_or_else(not_found)?))
+}
+
+async fn get_result(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobResult>> {
+    let view = state.database.job(id)?.ok_or_else(not_found)?;
+    Ok(Json(state.database.result(id)?.ok_or_else(|| {
+        ApiError(
+            StatusCode::CONFLICT,
+            format!("no command result for job {id} ({})", view.status),
+        )
+    })?))
+}
+
+async fn cancel(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobView>> {
+    let job = state.database.cancel(id)?.ok_or_else(not_found)?;
+    if job.status == "cancelling"
+        && let Some(cancel) = state.active.lock().map_err(|_| unavailable())?.get(&id)
+    {
+        cancel.cancel();
+    }
+    Ok(Json(job))
+}
+
+fn unavailable() -> ApiError {
+    ApiError(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "controller state unavailable".into(),
+    )
+}
+
+async fn get_config(State(state): State<App>) -> ApiResult<Json<ControllerConfig>> {
+    Ok(Json(state.database.config()?))
+}
+
+async fn put_config(
+    State(state): State<App>,
+    Json(config): Json<ControllerConfig>,
+) -> ApiResult<Json<ControllerConfig>> {
+    let validated = Config::parse(&config.toml).map_err(invalid)?;
+    let mut pool = state.pool.write().await;
+    let updated = state
+        .database
+        .replace_config(config.version, &config.toml)?
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::CONFLICT,
+                "config version changed or jobs are still active".into(),
+            )
+        })?;
+    *pool = Arc::new(Pool::managed(
+        validated,
+        state.database.clone(),
+        state.dagger.clone(),
+    ));
+    Ok(Json(updated))
+}
+
+async fn attempts(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<Vec<Attempt>>> {
+    state.database.job(id)?.ok_or_else(not_found)?;
+    Ok(Json(state.database.attempts(id)?))
+}
+
+#[derive(Deserialize)]
+struct StatsQuery {
+    since_seconds: Option<u64>,
+}
+
+async fn stats(
+    State(state): State<App>,
+    Query(query): Query<StatsQuery>,
+) -> ApiResult<Json<Stats>> {
+    let pool = state.pool.read().await;
+    Ok(Json(pool.stats(Duration::from_secs(
+        query.since_seconds.unwrap_or(86_400),
+    ))?))
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    after: Option<i64>,
+}
+
+struct Watch {
+    cursor: i64,
+    buffer: VecDeque<JobEvent>,
+    state: App,
+    job: i64,
+}
+
+async fn events(
+    State(state): State<App>,
+    Path(id): Path<i64>,
+    Query(query): Query<EventQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
+    state.database.job(id)?.ok_or_else(not_found)?;
+    let header = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0);
+    let watch = Watch {
+        cursor: header.max(query.after.unwrap_or(0)),
+        buffer: VecDeque::new(),
+        state,
+        job: id,
+    };
+    Ok(Sse::new(stream::unfold(watch, next_event)).keep_alive(KeepAlive::default()))
+}
+
+async fn next_event(mut watch: Watch) -> Option<(std::result::Result<Event, Infallible>, Watch)> {
+    loop {
+        if let Some(event) = watch.buffer.pop_front() {
+            watch.cursor = event.id;
+            let message = Event::default()
+                .id(event.id.to_string())
+                .event(event.kind.clone())
+                .json_data(&event)
+                .ok()?;
+            return Some((Ok(message), watch));
+        }
+        let notified = watch.state.database.notify().notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let job = watch.state.database.job(watch.job).ok()??;
+        watch.buffer = watch
+            .state
+            .database
+            .changes(watch.job, watch.cursor)
+            .ok()?
+            .into();
+        if !watch.buffer.is_empty() {
+            continue;
+        }
+        if job.is_terminal() {
+            return None;
+        }
+        tokio::select! {
+            _ = watch.state.shutdown.cancelled() => return None,
+            _ = &mut notified => {}
+        }
+    }
+}
+
+async fn schedule(state: App, limit: usize) -> Result<()> {
+    let mut jobs = FuturesUnordered::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        while jobs.len() < limit && !state.shutdown.is_cancelled() {
+            let Some(claim) = state.database.claim()? else {
+                break;
+            };
+            let token = state.shutdown.child_token();
+            state
+                .active
+                .lock()
+                .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
+                .insert(claim.id, token.clone());
+            jobs.push(execute(state.clone(), claim, token));
+        }
+        tokio::select! {
+            _ = state.shutdown.cancelled() => break,
+            _ = state.database.notify().notified() => {},
+            _ = tick.tick() => {},
+            Some(result) = jobs.next(), if !jobs.is_empty() => { result?; }
+        }
+    }
+    while let Some(result) = jobs.next().await {
+        result?;
+    }
+    Ok(())
+}
+
+async fn execute(state: App, mut claim: Claimed, cancel: CancellationToken) -> Result<()> {
+    let pool = state.pool.read().await.clone();
+    let current = state
+        .database
+        .job(claim.id)?
+        .context("claimed job disappeared")?;
+    if current.status == "cancelling" {
+        cancel.cancel();
+    }
+    let outcome = match prepare(&state, &pool, &mut claim.job) {
+        Ok(()) => {
+            let ticket = Ticket::managed(state.database.clone(), claim.id, claim.request);
+            pool.run_ticket(claim.job.job, claim.job.options, &ticket, &cancel)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    let finished = state
+        .database
+        .finish(claim.id, outcome, state.shutdown.is_cancelled());
+    state
+        .active
+        .lock()
+        .map_err(|_| anyhow::anyhow!("active job map poisoned"))?
+        .remove(&claim.id);
+    finished
+}
+
+async fn reconcile(state: App) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = state.shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        tokio::select! {
+            _ = state.shutdown.cancelled() => return,
+            result = async { state.pool.read().await.reconcile().await } =>
+                if let Err(error) = result { eprintln!("buildpool: controller reconciliation failed: {error:#}"); }
+        }
+    }
+}
