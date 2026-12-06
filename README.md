@@ -144,3 +144,30 @@ bump immediately through the Actions UI or GitHub CLI.
 
 After the tap update merges, install with `brew install pecheriere/tap/buildpool`
 or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
+
+## Egress proxy releases
+
+The maintainer enables immutable releases and protects `egress-v*` tags from
+updates and deletion in the repository settings. Then the maintainer signs an
+`egress-vX.Y.Z` tag on `main` using the workspace version in `Cargo.toml`. The
+workflow verifies the tag against `.github/release-signers` and publishes the
+Linux x86-64 proxy and its SHA-256 checksum with provenance.
+
+Run these commands from a clean checkout of the intended `main` commit, with
+`tag` set to the matching `egress-vX.Y.Z`.
+
+```sh
+git -c gpg.format=ssh tag -s "$tag" -m "Buildpool egress $tag"
+git push origin "refs/tags/$tag:refs/tags/$tag"
+```
+
+After the release publishes, verify the downloaded binary and the checksum
+before pinning its digest in the worker bootstrap.
+
+```sh
+gh release download "$tag" --repo pecheriere/buildpool --pattern 'buildpool-egress-linux-amd64*'
+shasum -a 256 -c buildpool-egress-linux-amd64.sha256
+gh attestation verify buildpool-egress-linux-amd64 --repo pecheriere/buildpool \
+  --signer-workflow pecheriere/buildpool/.github/workflows/release-egress.yml \
+  --source-ref "refs/tags/$tag" --deny-self-hosted-runners
+```
