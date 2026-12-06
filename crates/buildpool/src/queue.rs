@@ -1,0 +1,120 @@
+use crate::{Provider, slots};
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tempfile::{NamedTempFile, TempDir};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Request {
+    pub platform: String,
+    pub provider: Option<Provider>,
+    pub spot: bool,
+    pub submitted_ms: u64,
+}
+
+impl Request {
+    pub fn age_seconds(&self) -> u64 {
+        now_ms().saturating_sub(self.submitted_ms) / 1000
+    }
+
+    pub fn needs_aws(&self) -> bool {
+        self.provider != Some(Provider::Mac)
+    }
+}
+
+pub(crate) struct Ticket {
+    pub id: String,
+    pub request: Request,
+    dir: TempDir,
+    _alive: File,
+}
+
+impl Ticket {
+    pub fn new(root: &Path, request: Request) -> Result<Self> {
+        let queue = root.join("queue");
+        fs::create_dir_all(&queue)?;
+        let dir = tempfile::Builder::new()
+            .prefix("job-")
+            .rand_bytes(16)
+            .tempdir_in(queue)?;
+        let id = dir
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("allocating a job ID")?
+            .to_owned();
+        let alive =
+            slots::lock(&dir.path().join("alive"), false)?.context("locking new queue ticket")?;
+        Ok(Self {
+            id,
+            request,
+            dir,
+            _alive: alive,
+        })
+    }
+
+    pub fn waiting(&self) -> Result<()> {
+        let mut new = NamedTempFile::new_in(self.dir.path())?;
+        serde_json::to_writer(new.as_file_mut(), &self.request)?;
+        new.persist(self.dir.path().join("waiting.json"))?;
+        Ok(())
+    }
+
+    pub fn leased(&self) -> Result<()> {
+        fs::remove_file(self.dir.path().join("waiting.json"))?;
+        Ok(())
+    }
+}
+
+pub(crate) fn pending(root: &Path) -> Result<Vec<Request>> {
+    let entries = match fs::read_dir(root.join("queue")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut requests: Vec<Request> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() || !entry.file_name().to_string_lossy().starts_with("job-")
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let bytes = match fs::read(dir.join("waiting.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        match slots::lock(&dir.join("alive"), false) {
+            Ok(None) => {
+                requests.push(serde_json::from_slice(&bytes).context("reading queued job")?)
+            }
+            Ok(Some(_)) => {
+                let _ = fs::remove_dir_all(dir);
+            }
+            Err(error) if !dir.exists() => {
+                let _ = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    requests.retain(Request::needs_aws);
+    requests.sort_by_key(|request| request.submitted_ms);
+    Ok(requests)
+}
+
+pub(crate) fn now_ms() -> u64 {
+    milliseconds(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
+
+pub(crate) fn milliseconds(duration: std::time::Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
+}

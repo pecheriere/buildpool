@@ -1,0 +1,49 @@
+default_platform = "linux/arm64"
+
+[[workers]]
+name = "laptop"
+provider = "mac"
+platform = "linux/arm64"
+slots = 1
+
+[[workers]]
+name = "ec2-test"
+provider = "aws"
+platform = "linux/amd64"
+slots = 1
+engine = "tcp://127.0.0.1:23491"
+
+# To manage AWS capacity, remove the static EC2 entry above and configure
+# one or both of the following. Replace the sample instance and group names.
+# [aws]
+# region = "us-east-2"
+# profile = "buildpool"
+# tailscale_dns_suffix = "example.ts.net"
+# interruption_queue = "https://sqs.us-east-2.amazonaws.com/123456789012/buildpool-interruptions"
+#
+# [[aws.instances]]
+# name = "personal-builder"
+# instance_id = "i-00000000000000001"
+# platform = "linux/amd64"
+# slots = 1
+# idle_seconds = 900
+#
+# [[aws.fleets]]
+# name = "spot-builders"
+# group = "buildpool-spot"
+# market = "spot"
+# platform = "linux/amd64"
+# slots_per_instance = 4
+# max_instances = 4
+# idle_seconds = 900
+# scale_after_seconds = 20
+#
+# [[aws.fleets]]
+# name = "fallback-builders"
+# group = "buildpool-on-demand"
+# market = "on-demand"
+# platform = "linux/amd64"
+# slots_per_instance = 4
+# max_instances = 1
+# idle_seconds = 300
+# fallback_after_seconds = 60

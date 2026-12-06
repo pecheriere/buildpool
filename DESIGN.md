@@ -1,0 +1,62 @@
+# Buildpool design
+
+## One CLI and a reusable Rust library
+
+The CLI is a client of the library. Placing a job takes a command, pinned environment, source, declared environment variables, expected platform and execution policy. A successful response carries an exit code, output streams, and optional artifacts. The CLI handles flags, local configuration, and terminal output. Cargo is one possible command. (owner's decision)
+
+**[call]** Use Dagger's Rust client library, `dagger-sdk`, inside the executor adapter and pin it to the engine version used in integration tests. Dagger manages its own build graph, file sync, and command cache. The library owns worker selection and can grow a native Linux executor for jobs that need kernel features such as Foreman's nested Bubblewrap. [Dagger client libraries](https://docs.dagger.io/reference/client-libraries/) · [Dagger Rust API](https://docs.rs/dagger-sdk/0.21.12/dagger_sdk/)
+
+## Worker providers
+
+**[call]** A provider manages capacity. A worker advertises a stable identity, platform, execution capabilities, and a number of slots. An executor takes a job and a slot, runs it, and reports its result. For example, an AWS provider can launch an EC2 instance with one worker that advertises eight slots. A Mac provider can start a bounded Colima guest with one slot. The same executor can use a Dagger engine from either provider. Foreman's full isolation suite calls for its own Linux executor capability.
+
+Buildpool accepts a configured inventory of existing engines. The AWS adapter also supports start, readiness, drain, and idle stop for a configured instance, plus scaling in configured Auto Scaling groups. AWS operations use the Rust SDK. SSM and direct Tailscale MagicDNS are selectable transports. The job path uses the same worker contract for either provider. [AWS SDK for Rust](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/welcome.html) · [Rust Auto Scaling examples](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/rust_auto-scaling_code_examples.html)
+
+## First available slot
+
+**[call]** First available means the first *ready, compatible* slot that the scheduler can claim. A stopped instance contributes no ready slots. A worker with the wrong architecture or missing execution capability cannot take the job. If all compatible slots are busy, the submission waits for a slot until its queue deadline.
+
+For the first version, a single submission machine can dispatch to multiple engines. It uses OS locks in one shared state directory across invocations, checks engine readiness concurrently, and skips unavailable engines. This offers a usable path from one worker to a fixed fleet. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
+
+**[call]** For multiple submission machines, use one coordinator to persist jobs and atomically lease ready slots. The single-Mac mode can run the same interface locally. Workers enforce their local slot limits as well, renew leased jobs, and drain on shutdown. A lease needs an attempt ID so a lost worker's late completion cannot overwrite a newer attempt. On lost capacity, retry only when the caller declared the job retryable. Keep the coordinator reachable independently of any worker pool that can scale to zero.
+
+## Spot capacity and idle release
+
+**[call]** Support explicitly configured Spot and On-Demand worker pools. Prefer Spot when requesting new capacity for jobs that declare they can be restarted. Keep On-Demand fallback opt-in, with a maximum size and a queue-wait threshold. Placement can still use an already-ready compatible slot according to the job's pool policy. Use a diversified set of eligible instance types and Availability Zones, the AWS `price-capacity-optimized` Spot strategy, and Capacity Rebalancing. Advertise slots from the CPU and RAM of the actual worker. [AWS Spot best practices](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-best-practices.html) · [Capacity Rebalancing](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-capacity-rebalancing.html)
+
+On a rebalance recommendation or interruption notice, mark the worker draining so it cannot claim another job. Flush attempt events while time remains. If the attempt is interrupted, record a worker-loss outcome and requeue only retryable jobs, preserving the original submit time. A stale attempt cannot publish artifacts, cache results through the coordinator, or replace the trusted seed. Bound retries so a bad pool cannot continually restart work. Scale-in hooks help with planned termination. Spot reclaim can still end a running attempt on short notice. [AWS termination behavior](https://docs.aws.amazon.com/autoscaling/ec2/userguide/gracefully-handle-instance-termination.html)
+
+**[call]** Make the idle timeout configurable per pool, with an option to keep workers warm and a minimum ready capacity that can be zero. Count a worker as idle when it has no leased work or exports in progress and the queue has no compatible job awaiting it. Atomically mark it draining before rechecking the leases and releasing capacity. For the standalone EC2 worker, stop the instance and retain its EBS cache. For fleet workers, scale the group in and terminate the chosen drained instances. Keep trusted seed snapshots outside that worker lifecycle so replacement works across Availability Zones. [EC2 stop and storage behavior](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-lifecycle.html) · [Auto Scaling lifecycle](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-lifecycle.html)
+
+## Queue-based scaling
+
+**[call]** Scale by worker profile using the number and age of compatible waiting jobs, the capacity they require, and the ready, busy, and starting slots. When demand exists and the pool is at zero, request initial capacity immediately. Include pending boots in the capacity already requested. Use repeated backlog observations before expanding further, and an idle window before scaling in. Limit total size and launch rate, and protect busy workers from planned scale-in. Keep a single reconciler in charge of desired capacity per pool. The Mac provider remains bounded by its configured VM capacity. [AWS queue-based scaling guidance](https://docs.aws.amazon.com/autoscaling/ec2/userguide/as-using-sqs-queue.html) · [Instance scale-in protection](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-instance-protection.html)
+
+Record why work is waiting, such as busy slots, workers booting, incompatible capacity, a pool limit, or unavailable Spot capacity. This helps distinguish a slow launch from a decision to let the queue wait. Only jobs with a provisionable worker profile should increase capacity for that profile.
+
+## Job analytics
+
+**[call]** Add per-attempt timing and outcomes alongside the single-instance AWS adapter. Start with a terminal summary and structured events keyed by job and attempt. Keep durable timing history outside ephemeral workers. Export traces and aggregate metrics through OpenTelemetry when a collector is configured. Dagger's spans can fill in engine-side details. The native Linux executor records the same top-level phases. [Dagger tracing](https://github.com/dagger/dagger#features) · [OpenTelemetry exporter configuration](https://opentelemetry.io/docs/specs/otel/protocol/exporter/)
+
+| Measurement | What it answers |
+| --- | --- |
+| Queue wait and oldest queued job | How long did the job wait for a lease, and which constraint kept it waiting? |
+| EC2 start, worker readiness, and SSM connection | How much of the wait came from bringing capacity online? |
+| Source preparation, sync time, and uploaded bytes when available | How much time did local scanning and transfer cost? Did an identical worktree still send data? |
+| Environment preparation, cache outcome, and command time | Did we pull or build an image, replay a cached result, or spend time executing the command? |
+| Output export and total wall time | When could the caller use the result, including any retries? |
+| Slot utilization, idle time, interruption count, and retry time | Did a cheaper fleet improve the outcome once idle time and rework are counted? |
+
+Show time to a ready worker within queue wait if it overlaps. Measure each duration at its owning component, and keep unsupported metrics unknown. An engine's source-sync duration alone does not establish how many bytes crossed the network. Summarize typical and tail latencies by job profile, provider, market type, and cache outcome. Keep job and attempt IDs in traces and events so fleet metrics can aggregate without a label for every run.
+
+## Source bytes and cache policy
+
+**[call]** Keep Dagger's filtered directory sync in the first version. Record elapsed time and bytes before adding a transfer service. If first-sync cost matters, use a Git base plus local changes or implement missing-blob upload using the Remote Execution API's CAS protocol. Dagger's directory sync already gives fast repeats on one worktree path. Hash-first transport can reduce the first upload for another path with identical files. [Dagger file-sync internals](https://github.com/dagger/dagger/blob/main/internal-docs/mutablecache.md#what-callers-actually-get) · [REAPI CAS](https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto)
+
+**[call]** Keep writable caches private to each worktree. Later, a successful trusted main run can publish a shared seed. Worktrees consume a read-only seed or a private copy and publish results only to their own scope. Keep the platform and toolchain identity in shared artifact keys.
+
+## Validation
+
+The repository stays local and private. Run Rust builds and tests on the dedicated EC2 test box. (owner's decision)
+
+Validate the existing execution behavior and the timing breakdown on the dedicated AWS box. For the single-box lifecycle, exercise wake from stopped, suppressing idle stop during an active job, and one clean idle stop. Before scaling the fleet, verify scale-out from zero, accounting for pending capacity, race-free scale-in, a simulated Spot interruption on retryable and non-retryable attempts, and stale completion rejection. Test hundreds of registered slots and concurrent claims against the coordinator. Mac runtime limits and parity require a separate Mac acceptance run when the owner authorizes one.

@@ -1,0 +1,16 @@
+[package]
+name = "buildpool-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "buildpool"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+buildpool = { path = "../buildpool" }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+tokio.workspace = true

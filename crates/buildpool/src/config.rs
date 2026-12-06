@@ -1,0 +1,244 @@
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::{
+    collections::HashSet,
+    fmt,
+    num::NonZeroU16,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Provider {
+    Mac,
+    Aws,
+}
+
+impl fmt::Display for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Mac => "mac",
+            Self::Aws => "aws",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    pub name: String,
+    pub provider: Provider,
+    pub platform: String,
+    pub slots: NonZeroU16,
+    pub engine: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub default_platform: String,
+    #[serde(default)]
+    pub workers: Vec<Worker>,
+    pub aws: Option<AwsConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Market {
+    Spot,
+    OnDemand,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsConfig {
+    #[serde(default = "aws_command")]
+    pub command: PathBuf,
+    pub profile: Option<String>,
+    pub region: String,
+    /// MagicDNS domain of workers enrolled as buildpool-<instance-id>.
+    pub tailscale_dns_suffix: Option<String>,
+    pub interruption_queue: Option<String>,
+    #[serde(default)]
+    pub instances: Vec<AwsInstance>,
+    #[serde(default)]
+    pub fleets: Vec<AwsFleet>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsInstance {
+    pub name: String,
+    pub instance_id: String,
+    pub platform: String,
+    pub slots: NonZeroU16,
+    #[serde(default = "engine_port")]
+    pub port: NonZeroU16,
+    pub idle_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsFleet {
+    pub name: String,
+    pub group: String,
+    pub market: Market,
+    pub platform: String,
+    pub slots_per_instance: NonZeroU16,
+    #[serde(default = "engine_port")]
+    pub port: NonZeroU16,
+    pub max_instances: NonZeroU16,
+    pub idle_seconds: Option<u64>,
+    #[serde(default = "scale_after")]
+    pub scale_after_seconds: u64,
+    pub fallback_after_seconds: Option<u64>,
+}
+
+fn aws_command() -> PathBuf {
+    "aws".into()
+}
+fn engine_port() -> NonZeroU16 {
+    NonZeroU16::new(1234).unwrap()
+}
+fn scale_after() -> u64 {
+    20
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
+pub(crate) fn instance_id(id: &str) -> bool {
+    id.strip_prefix("i-").is_some_and(|tail| {
+        matches!(tail.len(), 8 | 17) && tail.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self> {
+        let contents =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let config: Self =
+            toml::from_str(&contents).with_context(|| format!("parsing {}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.default_platform.is_empty(),
+            "default_platform is empty"
+        );
+        ensure!(
+            !self.workers.is_empty()
+                || self
+                    .aws
+                    .as_ref()
+                    .is_some_and(|aws| !aws.instances.is_empty() || !aws.fleets.is_empty()),
+            "configure at least one worker or AWS pool"
+        );
+        let mut names = HashSet::new();
+        let mut engines = HashSet::new();
+        for worker in &self.workers {
+            ensure!(
+                valid_name(&worker.name)
+                    && !worker.name.strip_prefix("ec2-").is_some_and(instance_id),
+                "invalid worker name: {:?}",
+                worker.name
+            );
+            ensure!(
+                names.insert(&worker.name),
+                "duplicate worker: {}",
+                worker.name
+            );
+            ensure!(
+                worker.platform.starts_with("linux/"),
+                "{} must specify a Linux platform",
+                worker.name
+            );
+            if let Some(engine) = &worker.engine {
+                ensure!(
+                    !engine.is_empty(),
+                    "{} has an empty engine address",
+                    worker.name
+                );
+                ensure!(
+                    engines.insert(engine),
+                    "multiple workers use the same engine address"
+                );
+            }
+            ensure!(
+                worker.provider == Provider::Mac || worker.engine.is_some(),
+                "AWS worker {} needs a Dagger engine address",
+                worker.name
+            );
+        }
+        ensure!(
+            self.workers
+                .iter()
+                .filter(|worker| worker.engine.is_none())
+                .count()
+                <= 1,
+            "only one worker can use the default local engine"
+        );
+        if let Some(aws) = &self.aws {
+            ensure!(!aws.region.is_empty(), "AWS region is required");
+            if let Some(domain) = &aws.tailscale_dns_suffix {
+                ensure!(
+                    domain.ends_with(".ts.net")
+                        && domain.split('.').all(|label| {
+                            !label.is_empty()
+                                && label.len() <= 63
+                                && label
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                        }),
+                    "invalid Tailscale MagicDNS suffix"
+                );
+            }
+            let mut instances = HashSet::new();
+            for instance in &aws.instances {
+                ensure!(
+                    valid_name(&instance.name) && names.insert(&instance.name),
+                    "invalid or duplicate AWS worker name: {}",
+                    instance.name
+                );
+                ensure!(
+                    instance_id(&instance.instance_id) && instances.insert(&instance.instance_id),
+                    "invalid or duplicate instance ID: {}",
+                    instance.instance_id
+                );
+                ensure!(
+                    instance.platform.starts_with("linux/"),
+                    "an AWS worker must use a Linux platform"
+                );
+            }
+            let mut groups = HashSet::new();
+            for fleet in &aws.fleets {
+                ensure!(
+                    valid_name(&fleet.name) && names.insert(&fleet.name),
+                    "invalid or duplicate AWS fleet name: {}",
+                    fleet.name
+                );
+                ensure!(
+                    !fleet.group.is_empty() && groups.insert(&fleet.group),
+                    "missing or duplicate Auto Scaling group: {}",
+                    fleet.group
+                );
+                ensure!(
+                    fleet.platform.starts_with("linux/"),
+                    "an AWS fleet must use a Linux platform"
+                );
+                ensure!(
+                    fleet.market == Market::OnDemand || fleet.fallback_after_seconds.is_none(),
+                    "fallback_after_seconds applies only to On-Demand fleets"
+                );
+            }
+        }
+        Ok(())
+    }
+}
