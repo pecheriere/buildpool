@@ -42,6 +42,8 @@ An AWS fleet refers to an existing, dedicated ASG with instance-count capacity. 
 
 Source files are filtered using Git ignore rules and mounted under `/workspace`. Pass `--env NAME=VALUE` for declared environment variables and `--exclude GLOB` for other files to omit. Ordinary commands can replay cached results. Use `--fresh` for live tests or commands that must execute each time.
 
+Use `--image IMAGE` for an OCI image or `--docker-context DIR` for a directory containing a `Dockerfile`. Dagger builds the latter on the selected worker. Dockerfile builds report context transfer and image preparation together as `environment_ms`, separately from source sync and the command request.
+
 ```sh
 buildpool run --source . --platform linux/amd64 --image rust:1.99.1-bookworm \
   --cache cargo-home=/usr/local/cargo/registry --cache target=/workspace/target \

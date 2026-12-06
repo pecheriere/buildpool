@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use buildpool::{Config, Job, Output, Pool, Provider, RunOptions};
+use buildpool::{Config, ContainerSource, Job, Output, Pool, Provider, RunOptions};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     collections::BTreeMap,
@@ -55,8 +55,15 @@ enum Action {
     Run {
         #[arg(long, default_value = ".")]
         source: PathBuf,
+        #[arg(
+            long,
+            required_unless_present = "docker_context",
+            conflicts_with = "docker_context"
+        )]
+        image: Option<String>,
+        /// Build the base environment from a Dockerfile on the worker.
         #[arg(long)]
-        image: String,
+        docker_context: Option<PathBuf>,
         #[arg(long)]
         platform: Option<String>,
         #[arg(long, value_enum)]
@@ -204,6 +211,7 @@ async fn run(cli: Cli) -> Result<u8> {
         Action::Run {
             source,
             image,
+            docker_context,
             platform,
             provider,
             env,
@@ -223,7 +231,11 @@ async fn run(cli: Cli) -> Result<u8> {
                 .map(|(path, destination)| Output { path, destination });
             let job = Job {
                 source,
-                image,
+                container: match (image, docker_context) {
+                    (Some(image), None) => ContainerSource::Image(image),
+                    (None, Some(path)) => ContainerSource::DockerContext(path),
+                    _ => unreachable!("clap enforces exactly one container source"),
+                },
                 argv,
                 env: environment(env)?,
                 exclude,

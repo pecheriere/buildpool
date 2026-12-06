@@ -10,6 +10,7 @@ pub struct Timing {
     pub aws_start_to_ready_ms: Option<u64>,
     pub source_sync_ms: Option<u64>,
     pub source_uploaded_bytes: Option<u64>,
+    pub environment_ms: Option<u64>,
     pub execution_request_ms: Option<u64>,
     pub forced_execution: bool,
     pub export_ms: Option<u64>,
@@ -60,6 +61,7 @@ pub struct Stats {
     pub connection: Percentiles,
     pub aws_start_to_ready: Percentiles,
     pub source_sync: Percentiles,
+    pub environment: Percentiles,
     pub execution_request: Percentiles,
     pub export: Percentiles,
     pub total: Percentiles,
@@ -144,6 +146,7 @@ impl Stats {
                     .filter_map(|a| a.timing.aws_start_to_ready_ms),
             ),
             source_sync: percentiles(attempts.iter().filter_map(|a| a.timing.source_sync_ms)),
+            environment: percentiles(attempts.iter().filter_map(|a| a.timing.environment_ms)),
             execution_request: percentiles(
                 attempts
                     .iter()

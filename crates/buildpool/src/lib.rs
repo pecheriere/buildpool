@@ -32,13 +32,18 @@ use tokio::{
 
 pub struct Job {
     pub source: PathBuf,
-    pub image: String,
+    pub container: ContainerSource,
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub exclude: Vec<String>,
     pub caches: BTreeMap<String, PathBuf>,
     pub output: Option<Output>,
     pub fresh: bool,
+}
+
+pub enum ContainerSource {
+    Image(String),
+    DockerContext(PathBuf),
 }
 
 pub struct Output {
@@ -147,7 +152,21 @@ impl Pool {
             !job.argv.is_empty() && !job.argv[0].is_empty(),
             "a command is required"
         );
-        ensure!(!job.image.is_empty(), "a container image is required");
+        match &mut job.container {
+            ContainerSource::Image(image) => {
+                ensure!(!image.is_empty(), "a container image is required")
+            }
+            ContainerSource::DockerContext(path) => {
+                *path = path
+                    .canonicalize()
+                    .context("resolving Docker build context")?;
+                ensure!(
+                    path.join("Dockerfile").is_file(),
+                    "no Dockerfile in {}",
+                    path.display()
+                );
+            }
+        }
         ensure!(
             !options.timeout.is_zero(),
             "the job timeout must be positive"

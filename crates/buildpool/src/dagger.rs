@@ -1,4 +1,4 @@
-use crate::{Job, JobResult, Output, Timing, Worker, queue::milliseconds};
+use crate::{ContainerSource, Job, JobResult, Output, Timing, Worker, queue::milliseconds};
 use anyhow::{Context, Result, ensure};
 use dagger_sdk::{
     Config,
@@ -19,6 +19,8 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::{Child, Command},
 };
+
+const PRIVATE_FILES: &[&str] = &["**/.git", "**/.env", "**/.env.*", "**/.aws", "**/.ssh"];
 
 pub(crate) struct Session {
     client: DefaultGraphQLClient,
@@ -110,16 +112,12 @@ impl Session {
         slot: u16,
         timing: &mut Timing,
     ) -> Result<JobResult> {
-        let mut excludes = vec![
-            "**/.git",
-            "**/.env",
-            "**/.env.*",
-            "**/.aws",
-            "**/.ssh",
+        let mut excludes = PRIVATE_FILES.to_vec();
+        excludes.extend([
             ".buildpool-state",
             ".buildpool-out",
             "**/.buildpool-export-*",
-        ];
+        ]);
         excludes.extend(job.exclude.iter().map(String::as_str));
         let sync = Instant::now();
         let source = self
@@ -134,14 +132,35 @@ impl Session {
             .await;
         timing.source_sync_ms = Some(milliseconds(sync.elapsed()));
         let source: String = source?;
-        let mut operations = format!(
-            "{{ container(platform: {}) {{ from(address: {}) {{ withDirectory(path: \"/workspace\", source: {}) {{ withWorkdir(path: \"/workspace\") {{",
-            json!(worker.platform),
-            json!(job.image),
-            json!(source),
-        );
-        let mut pointer = String::from("/container/from/withDirectory/withWorkdir");
-        let mut depth = 5;
+        let (mut operations, mut pointer, mut depth) = match &job.container {
+            ContainerSource::Image(image) => (
+                format!(
+                    "{{ container(platform: {}) {{ from(address: {}) {{",
+                    json!(worker.platform),
+                    json!(image)
+                ),
+                String::from("/container/from"),
+                3,
+            ),
+            ContainerSource::DockerContext(path) => {
+                let prepare = Instant::now();
+                let container = self.query(
+                    &format!("{{ host {{ directory(path: {}, exclude: {}) {{ dockerBuild {{ sync }} }} }} }}",
+                        json!(path.to_str().context("Docker context path must be UTF-8")?), json!(PRIVATE_FILES)),
+                    "/host/directory/dockerBuild/sync",
+                ).await;
+                timing.environment_ms = Some(milliseconds(prepare.elapsed()));
+                let container: String = container?;
+                (
+                    format!("{{ loadContainerFromID(id: {}) {{", json!(container)),
+                    String::from("/loadContainerFromID"),
+                    2,
+                )
+            }
+        };
+        operations.push_str(&format!(" withDirectory(path: \"/workspace\", source: {}) {{ withWorkdir(path: \"/workspace\") {{", json!(source)));
+        pointer.push_str("/withDirectory/withWorkdir");
+        depth += 2;
         for (name, value) in &job.env {
             operations.push_str(&format!(
                 " withEnvVariable(name: {}, value: {}) {{",
