@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use buildpool::{
     Config, ContainerSource, Job, JobResult, Network, Networks, Output, Pool, Provider, RunOptions,
-    controller::{self, Client, ControllerConfig, ServeOptions, Submission},
+    controller::{self, Client, ControllerCapacity, ControllerConfig, ServeOptions, Submission},
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
@@ -157,6 +157,8 @@ enum Jobs {
 #[derive(Subcommand)]
 enum ConfigAction {
     Show,
+    /// Show or set how many jobs the controller may schedule concurrently.
+    MaxInFlight { limit: Option<NonZeroUsize> },
     Apply {
         file: PathBuf,
         #[arg(long)]
@@ -268,6 +270,17 @@ async fn run(cli: Cli) -> Result<u8> {
             let client = remote()?;
             match action {
                 ConfigAction::Show => print_json(&client.config().await?)?,
+                ConfigAction::MaxInFlight { limit } => {
+                    let capacity = match limit {
+                        Some(max_in_flight) => {
+                            client
+                                .replace_capacity(&ControllerCapacity { max_in_flight })
+                                .await?
+                        }
+                        None => client.capacity().await?,
+                    };
+                    print_json(&capacity)?;
+                }
                 ConfigAction::Apply {
                     file,
                     expect_version,

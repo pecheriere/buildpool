@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Value, json};
 use std::{
     fs::File,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -33,6 +34,8 @@ struct Inner {
 
 const JOB_FIELDS: &str =
     "id, status, config_version, submitted_ms, started_ms, finished_ms, worker, slot, error";
+
+const MAX_IN_FLIGHT_KEY: &str = "max-in-flight";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS config (
@@ -287,6 +290,31 @@ impl Database {
 
     pub(crate) fn notify(&self) -> &Notify {
         &self.0.notify
+    }
+
+    pub(crate) fn max_in_flight(&self) -> Result<Option<NonZeroUsize>> {
+        let value: Option<Vec<u8>> = self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM controller_state WHERE key=?1",
+                    [MAX_IN_FLIGHT_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        value
+            .map(|value| serde_json::from_slice(&value).context("reading saved controller capacity"))
+            .transpose()
+    }
+
+    pub(crate) fn set_max_in_flight(&self, limit: NonZeroUsize) -> Result<()> {
+        self.transaction(|tx| {
+            tx.execute(
+                "INSERT INTO controller_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![MAX_IN_FLIGHT_KEY, serde_json::to_vec(&limit)?],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn config(&self) -> Result<ControllerConfig> {

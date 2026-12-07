@@ -19,7 +19,7 @@ Run with `--provider mac` or `--provider aws` to constrain placement. Without a 
 
 ## Controller and job history
 
-`buildpool serve` owns the queue, leases, AWS reconciliation, and job history. It binds to loopback and requires the same `BUILDPOOL_API_TOKEN` on the server and its clients. Start one controller per worker pool and use a local disk for its SQLite database. The default path is `.buildpool-state/controller.sqlite` beside the configuration file. Set `--max-in-flight` to limit how many jobs the controller can schedule or run at once. In this mode the controller performs the work of `manage`.
+`buildpool serve` owns the queue, leases, AWS reconciliation, and job history. It binds to loopback and requires the same `BUILDPOOL_API_TOKEN` on the server and its clients. Start one controller per worker pool and use a local disk for its SQLite database. The default path is `.buildpool-state/controller.sqlite` beside the configuration file. Set `--max-in-flight` as the startup default for how many jobs the controller can schedule or run at once. Use `buildpool config max-in-flight 8` to change it live. Existing jobs finish if you lower the limit. The API setting persists across restarts. In this mode the controller performs the work of `manage`.
 
 ```sh
 export BUILDPOOL_API_TOKEN="$(openssl rand -hex 32)"
@@ -36,6 +36,7 @@ buildpool jobs watch "$job_id"
 buildpool jobs attempts "$job_id"
 buildpool stats --since-seconds 604800
 buildpool config show
+buildpool config max-in-flight 8
 buildpool config apply buildpool.toml --expect-version 1
 ```
 
