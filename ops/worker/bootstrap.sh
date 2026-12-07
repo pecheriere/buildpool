@@ -4,15 +4,29 @@
 # isolation on workers"). Ubuntu 24.04 only: `destroy table` needs nft 1.0.8+ and kernel 6.3+.
 set -Eeuo pipefail
 
+EGRESS_TAG='v0.2.1'
+EGRESS_SHA256=''
+if [[ ! "$EGRESS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+  echo 'the worker needs a verified egress release digest' >&2
+  exit 1
+fi
+: "${BUILDPOOL_EGRESS_PUBLIC_KEY:?set the controller Ed25519 public key in PEM format}"
+
 # A failed apply must not leave an engine running on a half-applied worker.
 # The trap never aborts itself, so a failing cleanup step does not hide the
 # original exit status.
+egress_download=
 cleanup_on_failure() {
   local status=$?
+  set +e
+  if [ -n "$egress_download" ]; then
+    rm -f -- "$egress_download"
+  fi
   if [ "$status" -ne 0 ]; then
-    set +e
+    systemctl stop buildpool-egress.service
     docker rm -f dagger-engine || systemctl stop docker.socket docker.service
   fi
+  return "$status"
 }
 trap cleanup_on_failure EXIT
 
@@ -30,6 +44,29 @@ fi
 install -d -m 0755 /etc/buildpool /etc/docker /etc/systemd/resolved.conf.d \
   /etc/systemd/system/docker.service.d /etc/sysctl.d
 
+printf '%s\n' "$BUILDPOOL_EGRESS_PUBLIC_KEY" >/etc/buildpool/egress.pub
+
+resolver_file=/run/systemd/resolve/resolv.conf
+resolvers_v4=$(awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ {
+  printf "%s%s", sep, $2; sep=", "
+}' "$resolver_file")
+resolvers_v6=$(awk '$1 == "nameserver" && $2 ~ /:/ && $2 ~ /^[0-9a-fA-F:.]+$/ {
+  printf "%s%s", sep, $2; sep=", "
+}' "$resolver_file")
+if [ -z "$resolvers_v4$resolvers_v6" ]; then
+  echo "no IP nameservers found in $resolver_file" >&2
+  exit 1
+fi
+
+resolver_rules() {
+  if [ -n "$resolvers_v4" ]; then
+    printf '    ip daddr { %s } meta l4proto { tcp, udp } th dport 53 accept\n' "$resolvers_v4"
+  fi
+  if [ -n "$resolvers_v6" ]; then
+    printf '    ip6 daddr { %s } meta l4proto { tcp, udp } th dport 53 accept\n' "$resolvers_v6"
+  fi
+}
+
 cat >/etc/buildpool/buildpool.nft <<EOF
 destroy table inet buildpool
 
@@ -38,6 +75,7 @@ table inet buildpool {
     type filter hook input priority filter - 10;
     iifname "dagger0" ct state established,related accept
     iifname "dagger0" meta l4proto { tcp, udp } th dport 53 accept
+    iifname "dagger0" ip daddr 10.87.0.1 tcp dport 3128 accept
     iifname "dagger0" counter reject with icmpx admin-prohibited
   }
 
@@ -60,6 +98,19 @@ table inet buildpool {
     type filter hook prerouting priority raw;
     iifname != "lo" ip daddr 127.0.0.0/8 counter drop
   }
+
+  chain output {
+    type filter hook output priority filter - 10;
+    meta skuid "buildpool-egress" jump egress_output
+  }
+
+  chain egress_output {
+    ct state established,related accept
+$(resolver_rules)
+    oifname "tailscale0" counter reject with icmpx admin-prohibited
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter reject with icmpx admin-prohibited
+    ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10 } counter reject with icmpx admin-prohibited
+  }
 }
 EOF
 
@@ -81,6 +132,29 @@ cat >/etc/systemd/system/docker.service.d/buildpool.conf <<'EOF'
 [Unit]
 Requires=buildpool-firewall.service
 After=buildpool-firewall.service
+EOF
+
+cat >/etc/systemd/system/buildpool-egress.service <<'EOF'
+[Unit]
+Description=Buildpool job egress proxy
+Requires=docker.service buildpool-firewall.service
+After=docker.service buildpool-firewall.service
+PartOf=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=buildpool-egress
+ExecStart=/usr/local/bin/buildpool-egress serve --listen 10.87.0.1:3128 --public-key /etc/buildpool/egress.pub
+Restart=on-failure
+RestartSec=1s
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
 EOF
 
 cat >/etc/docker/daemon.json <<'EOF'
@@ -113,8 +187,17 @@ apt_retry() {
   return 1
 }
 apt_retry apt-get -o DPkg::Lock::Timeout=300 update -qq
-apt_retry apt-get -o DPkg::Lock::Timeout=300 install -y -qq docker.io nftables
+apt_retry apt-get -o DPkg::Lock::Timeout=300 install -y -qq curl docker.io nftables
 systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
+
+egress_download=$(mktemp /usr/local/bin/.buildpool-egress.XXXXXX)
+curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+  --retry 3 --max-time 120 --output "$egress_download" \
+  "https://github.com/pecheriere/buildpool/releases/download/$EGRESS_TAG/buildpool-egress-linux-amd64"
+printf '%s  %s\n' "$EGRESS_SHA256" "$egress_download" | sha256sum --check --status
+chmod 0755 "$egress_download"
+mv -f "$egress_download" /usr/local/bin/buildpool-egress
+egress_download=
 
 # 3. Load the firewall before Docker. `enable --now` would load nothing on a
 # reapply, because the oneshot unit stays active, so restart it.
@@ -134,3 +217,10 @@ docker run -d --name dagger-engine --privileged --network host \
   --restart unless-stopped -v dagger-engine-cache:/var/lib/dagger \
   "$ENGINE_IMAGE" \
   --addr tcp://127.0.0.1:1234 --network-name dagger --network-cidr 10.87.0.0/16
+
+# Docker brings up the bridge as the engine starts. The service retries its
+# bind after reboot, and a bootstrap checks that the proxy is listening.
+systemctl enable buildpool-egress.service
+systemctl restart buildpool-egress.service
+curl --fail --silent --show-error --noproxy '*' --retry 12 --retry-all-errors \
+  --retry-delay 1 --max-time 2 http://10.87.0.1:3128/attest >/dev/null

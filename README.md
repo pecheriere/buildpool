@@ -184,3 +184,9 @@ gh attestation verify buildpool-egress-linux-amd64 --repo pecheriere/buildpool \
   --signer-workflow pecheriere/buildpool/.github/workflows/release.yml \
   --source-ref "refs/tags/$tag" --deny-self-hosted-runners
 ```
+
+Set `BUILDPOOL_EGRESS_PUBLIC_KEY` to the controller's Ed25519 public key
+PEM when applying the worker bootstrap. The bootstrap checks the pinned
+SHA-256, installs the proxy as an unprivileged systemd service, and checks
+its listener on the Dagger gateway at `10.87.0.1:3128`. Take a worker out
+of the pool before reapplying the bootstrap.
