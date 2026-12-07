@@ -90,6 +90,8 @@ Before enabling Spot in production, verify real fleet scale-out from zero, insta
 
 `--timings` prints the final attempt's timings to stderr. `stats` reads p50/p95 measurements and interruption counts from the controller or the direct-mode state directory. For individual JSON records, use `jobs attempts ID` with the controller or `stats --attempts` in direct mode. Connection and AWS startup overlap queue wait. Dagger's execution request includes image preparation and cache lookup. Uploaded bytes and exact Dagger cache hits require engine telemetry and are currently unavailable in the CLI's summary. Dagger sessions carry the job and attempt labels for trace correlation.
 
+See the [Spot pilot plan](docs/plans/spot-pilot.md) for the matched On-Demand baseline, evidence collection, and rollout gates.
+
 ## Builds
 
 Source files are filtered using Git ignore rules and mounted under `/workspace`. Pass `--env NAME=VALUE` for declared environment variables and `--exclude GLOB` for other files to omit. Ordinary commands can replay cached results. Use `--fresh` for live tests or commands that must execute each time.
