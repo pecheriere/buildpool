@@ -75,6 +75,21 @@ fn instance_worker(instance: &AwsInstance) -> Worker {
     }
 }
 
+fn instance_available(instance: &AwsInstance, state: InstanceState, slots: &Slots) -> Result<u32> {
+    let capacity = u32::from(instance.slots.get());
+    match state {
+        InstanceState::Running => {
+            let worker = instance_worker(instance);
+            if slots.worker_flags(&worker.name)?.0 {
+                return Ok(0);
+            }
+            Ok(capacity.saturating_sub(slots.occupied(&worker)?))
+        }
+        InstanceState::Starting | InstanceState::Stopped => Ok(capacity),
+        InstanceState::Stopping | InstanceState::Gone => Ok(0),
+    }
+}
+
 fn fleet_worker(fleet: &AwsFleet, id: &str) -> Worker {
     Worker {
         name: format!("ec2-{id}"),
@@ -164,6 +179,7 @@ impl Demand {
 fn assign(
     requests: &[Request],
     view: &AwsView<'_>,
+    instance_capacity: &[u32],
     capacities: &[Capacity],
 ) -> (Vec<Demand>, Vec<Demand>) {
     let mut instances: Vec<Demand> = view.instances.iter().map(|_| Demand::default()).collect();
@@ -214,11 +230,15 @@ fn assign(
             .instances
             .iter()
             .enumerate()
-            .find(|(i, (instance, state))| {
+            .filter(|(i, (instance, _))| {
                 instance.platform == request.platform
                     && group_choices.is_empty()
-                    && *state != InstanceState::Gone
-                    && instances[*i].count < u32::from(instance.slots.get())
+                    && instances[*i].count < instance_capacity[*i]
+            })
+            .min_by_key(|(_, (_, state))| match state {
+                InstanceState::Running => 0,
+                InstanceState::Starting => 1,
+                _ => 2,
             })
             .map(|(i, _)| i);
         let fleet = on_demand
@@ -299,7 +319,12 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let (instance_demand, fleet_demand) = assign(&requests, &view, &capacities);
+    let instance_capacity = view
+        .instances
+        .iter()
+        .map(|(instance, state)| instance_available(instance, *state, slots))
+        .collect::<Result<Vec<_>>>()?;
+    let (instance_demand, fleet_demand) = assign(&requests, &view, &instance_capacity, &capacities);
 
     let mut candidates = Vec::new();
     for ((instance, state), demand) in view.instances.iter().zip(instance_demand) {
@@ -409,6 +434,63 @@ fn retire_idle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let slots = Slots::Files(directory.path().into());
+        let pilot = AwsInstance {
+            name: "pilot".into(),
+            instance_id: "i-00000000000000001".into(),
+            platform: "linux/amd64".into(),
+            slots: 2.try_into().unwrap(),
+            port: 1234.try_into().unwrap(),
+            idle_seconds: None,
+        };
+        let standby = AwsInstance {
+            name: "standby".into(),
+            instance_id: "i-00000000000000002".into(),
+            slots: 6.try_into().unwrap(),
+            ..pilot.clone()
+        };
+        let request = Request {
+            platform: pilot.platform.clone(),
+            provider: Some(Provider::Aws),
+            spot: false,
+            submitted_ms: now_ms(),
+        };
+        let mut view = AwsView {
+            instances: vec![
+                (&pilot, InstanceState::Running),
+                (&standby, InstanceState::Stopped),
+            ],
+            fleets: Vec::new(),
+        };
+        let demand = |view: &AwsView<'_>| {
+            let available = view
+                .instances
+                .iter()
+                .map(|(instance, state)| instance_available(instance, *state, &slots).unwrap())
+                .collect::<Vec<_>>();
+            assign(std::slice::from_ref(&request), view, &available, &[])
+                .0
+                .into_iter()
+                .map(|demand| demand.count)
+                .collect::<Vec<_>>()
+        };
+
+        let pilot_worker = instance_worker(&pilot);
+        let _first = slots.try_acquire(&pilot_worker).unwrap().unwrap();
+        assert_eq!(demand(&view), [1, 0]);
+        let _second = slots.try_acquire(&pilot_worker).unwrap().unwrap();
+        assert_eq!(demand(&view), [0, 1]);
+
+        view.instances[0].1 = InstanceState::Stopped;
+        view.instances[1].1 = InstanceState::Starting;
+        assert_eq!(demand(&view), [0, 1]);
+        view.instances[1].1 = InstanceState::Running;
+        assert_eq!(demand(&view), [0, 1]);
+    }
 
     #[test]
     fn starts_one_worker_from_zero_and_accounts_for_pending_slots() {
