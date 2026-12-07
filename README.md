@@ -89,11 +89,29 @@ buildpool --config buildpool.toml stats
 
 `run` can request capacity while a job waits. In direct mode, keep `manage` running on the submitting machine to reconcile when no jobs are being submitted. Use the same state directory for both. `manage --once` performs one tick. Set `idle_seconds` to release idle capacity. A standalone instance stops with its EBS disk intact. A fleet worker is drained and retired down to the ASG minimum. Omit the setting to keep capacity warm.
 
-An AWS fleet refers to an existing, dedicated ASG with instance-count capacity. Use instance types that can all provide the configured platform and slot count, preinstall the engine, and keep Buildpool as the only capacity controller for the group. Configure Spot groups in AWS with a Spot-only purchase policy, `price-capacity-optimized` allocation, and Capacity Rebalancing. Buildpool honors its own `max_instances` and the group's maximum. Optional `interruption_queue` is a dedicated SQS queue receiving EC2 rebalance recommendations and Spot interruption warnings from EventBridge.
+For a small Spot pilot, create a dedicated Auto Scaling group (ASG) with instance-count capacity, minimum and initial desired capacity of zero, and a maximum of two instances. Use a Spot-only purchase policy, the `price-capacity-optimized` allocation strategy, Capacity Rebalancing, and multiple eligible instance types and Availability Zones. Each type must support the platform and slot count you advertise. Use the worker bootstrap in the launch template and leave scaling policies disabled so Buildpool controls desired capacity. In `buildpool.example.toml`, the example Spot fleet has two slots per instance and scales to two instances. The optional On-Demand fallback fleet can add one instance.
 
-`--spot-retries N` opts a restartable command into Spot. `N` bounds retries after confirmed worker loss. Command exits and local timeouts are final. To allow requests for On-Demand fallback for Spot jobs, configure `fallback_after_seconds` on an On-Demand fleet. Cached build state on retired fleet workers is disposable. Automatic trusted seed publication is future work.
+`--spot-retries N` opts a restartable command into Spot, including when `N` is zero. With a compatible Spot fleet configured, Buildpool tries ready Spot slots first. An AWS job waits for Spot up to its `--wait-seconds` deadline unless an On-Demand fleet sets `fallback_after_seconds` and that much time has elapsed since submission. That fleet can then serve the job or scale out within its limit. Standalone and static AWS workers do not participate in timed fallback. A compatible Mac worker remains eligible when the job permits it. Without a compatible Spot fleet, an opted-in job can use ordinary compatible workers. Jobs without Spot opt-in continue to use ordinary workers and never claim Spot.
+
+For notice delivery, target a dedicated standard SQS queue with a regional EventBridge rule using the following event pattern. Send the full event so Buildpool can read `detail.instance-id`.
+
+```json
+{
+  "source": ["aws.ec2"],
+  "detail-type": [
+    "EC2 Instance Rebalance Recommendation",
+    "EC2 Spot Instance Interruption Warning"
+  ]
+}
+```
+
+Allow `events.amazonaws.com` to perform `sqs:SendMessage` in the queue policy with the rule ARN as `aws:SourceArn`. Grant the controller `sqs:ReceiveMessage` and `sqs:DeleteMessage` on that queue and set its URL as `aws.interruption_queue`. Run one controller for the inventory and queue. Buildpool persists the drain before acknowledging the notice. If AWS later reclaims the worker, a missing command result can be retried after EC2 confirms the loss, up to `N` times. Command results, export failures after a result, execution timeouts, and cancellations are final. A Buildpool idle scale-in selects a worker with no leases, closes admission, and then requests retirement. When AWS initiates a replacement or reclaim, jobs already leased can run for whatever time AWS leaves. Cached build state on retired fleet workers is disposable.
+
+Before enabling Spot in production, verify real fleet scale-out from zero, instance bootstrap and registration, EventBridge delivery and SQS permissions, and a controlled interruption on a disposable Spot instance. Verify that Buildpool scales the drained fleet back to its minimum and that a real reclaim leaves the expected attempt history. [Spot interruption testing](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/initiate-a-spot-instance-interruption.html) · [EventBridge queue policy](https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-use-resource-based.html)
 
 `--timings` prints the final attempt's timings to stderr. `stats` reads p50/p95 measurements and interruption counts from the controller or the direct-mode state directory. For individual JSON records, use `jobs attempts ID` with the controller or `stats --attempts` in direct mode. Connection and AWS startup overlap queue wait. Dagger's execution request includes image preparation and cache lookup. Uploaded bytes and exact Dagger cache hits require engine telemetry and are currently unavailable in the CLI's summary. Dagger sessions carry the job and attempt labels for trace correlation.
+
+See the [Spot pilot plan](docs/plans/spot-pilot.md) for the matched On-Demand baseline, evidence collection, and rollout gates.
 
 ## Builds
 

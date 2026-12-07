@@ -168,6 +168,11 @@ impl Slots {
                     if let Some(file) = lock(&slot_path(dir, worker, number), false)? {
                         let activity = dir.join(format!("{}.activity", worker.name));
                         touch(&activity)?;
+                        // A notice can mark draining while other leases hold
+                        // the shared gate. Recheck at the point of admission.
+                        if self.worker_flags(&worker.name)?.0 {
+                            return Ok(None);
+                        }
                         return Ok(Some(Slot {
                             worker: worker.clone(),
                             number,
