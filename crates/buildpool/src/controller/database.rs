@@ -303,7 +303,9 @@ impl Database {
                 .optional()?)
         })?;
         value
-            .map(|value| serde_json::from_slice(&value).context("reading saved controller capacity"))
+            .map(|value| {
+                serde_json::from_slice(&value).context("reading saved controller capacity")
+            })
             .transpose()
     }
 

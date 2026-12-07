@@ -158,7 +158,9 @@ enum Jobs {
 enum ConfigAction {
     Show,
     /// Show or set how many jobs the controller may schedule concurrently.
-    MaxInFlight { limit: Option<NonZeroUsize> },
+    MaxInFlight {
+        limit: Option<NonZeroUsize>,
+    },
     Apply {
         file: PathBuf,
         #[arg(long)]

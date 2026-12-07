@@ -536,7 +536,10 @@ slots = 1"#;
             database.clone(),
             PathBuf::from("dagger"),
         );
-        let max_in_flight = database.max_in_flight().unwrap().unwrap_or(NonZeroUsize::MIN);
+        let max_in_flight = database
+            .max_in_flight()
+            .unwrap()
+            .unwrap_or(NonZeroUsize::MIN);
         Arc::new(StateData {
             database,
             root: root.canonicalize().unwrap(),
@@ -620,8 +623,13 @@ slots = 1"#;
         std::fs::create_dir(dir.path().join("source")).unwrap();
         let mut ids = Vec::new();
         for _ in 0..3 {
-            let (status, body) =
-                send_to(state.clone(), reqwest::Method::POST, "/v1/jobs", &submission).await;
+            let (status, body) = send_to(
+                state.clone(),
+                reqwest::Method::POST,
+                "/v1/jobs",
+                &submission,
+            )
+            .await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
             ids.push(serde_json::from_str::<JobView>(&body).unwrap().id);
         }
@@ -648,9 +656,18 @@ slots = 1"#;
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(claim_with_capacity(&state, 2).unwrap().is_none());
-        assert_eq!(state.database.job(ids[0]).unwrap().unwrap().status, "scheduling");
-        assert_eq!(state.database.job(ids[1]).unwrap().unwrap().status, "scheduling");
-        assert_eq!(state.database.job(ids[2]).unwrap().unwrap().status, "queued");
+        assert_eq!(
+            state.database.job(ids[0]).unwrap().unwrap().status,
+            "scheduling"
+        );
+        assert_eq!(
+            state.database.job(ids[1]).unwrap().unwrap().status,
+            "scheduling"
+        );
+        assert_eq!(
+            state.database.job(ids[2]).unwrap().unwrap().status,
+            "queued"
+        );
         assert_eq!(state.database.config().unwrap().version, 1);
     }
 
@@ -677,7 +694,8 @@ slots = 1"#;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         drop(state);
 
-        let (status, body) = send_to(test_state(dir.path()), reqwest::Method::GET, endpoint, "").await;
+        let (status, body) =
+            send_to(test_state(dir.path()), reqwest::Method::GET, endpoint, "").await;
         assert_eq!(status, StatusCode::OK);
         let capacity: ControllerCapacity = serde_json::from_str(&body).unwrap();
         assert_eq!(capacity.max_in_flight.get(), 7);

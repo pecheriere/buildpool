@@ -122,8 +122,12 @@ impl Client {
         self.request(Method::GET, "/v1/capacity", None::<&()>).await
     }
 
-    pub async fn replace_capacity(&self, capacity: &ControllerCapacity) -> Result<ControllerCapacity> {
-        self.request(Method::PUT, "/v1/capacity", Some(capacity)).await
+    pub async fn replace_capacity(
+        &self,
+        capacity: &ControllerCapacity,
+    ) -> Result<ControllerCapacity> {
+        self.request(Method::PUT, "/v1/capacity", Some(capacity))
+            .await
     }
 
     pub async fn config(&self) -> Result<ControllerConfig> {
