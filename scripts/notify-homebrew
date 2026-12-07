@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Start the tap update for a published Buildpool release using Warden.
+set -euo pipefail
+
+if ! [[ ( "$#" = 1 || ( "$#" = 2 && "${2:-}" =~ ^[0-9a-f]{40}$ ) ) &&
+  "${1:-}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "usage: scripts/notify-homebrew vX.Y.Z [release-commit]" >&2
+  exit 2
+fi
+
+tag=$1
+commit=${2:-}
+release_repo=pecheriere/buildpool
+tap_repo=pecheriere/homebrew-tap
+
+if [ -n "$commit" ]; then
+  printf 'Waiting for the signed %s release workflow.\n' "$tag"
+  # Allow two hours for runner queues and builds, with the scheduled tap as a
+  # fallback if the Mac loses its connection.
+  for ((attempt = 0; attempt < 720; attempt++)); do
+    if run=$(gh run list --repo "$release_repo" --workflow release.yml --event push \
+      --branch "$tag" --commit "$commit" --limit 1 --json status,conclusion,url \
+      --jq '.[0] | select(.status == "completed") | [.conclusion, .url] | @tsv') &&
+      [ -n "$run" ]; then
+      IFS=$'\t' read -r conclusion url <<< "$run"
+      if [ "$conclusion" != success ]; then
+        printf 'Release workflow ended with %s: %s\n' "$conclusion" "$url" >&2
+        exit 1
+      fi
+      break
+    fi
+    sleep 10
+  done
+  if [ "$attempt" -eq 720 ]; then
+    printf 'Timed out waiting for the %s release workflow.\n' "$tag" >&2
+    exit 1
+  fi
+fi
+
+published=$(gh release view "$tag" --repo "$release_repo" --json isDraft,isPrerelease \
+  --jq '(.isDraft or .isPrerelease) | not')
+if [ "$published" != true ]; then
+  printf '%s is not a published stable release.\n' "$tag" >&2
+  exit 1
+fi
+
+grants=$(warden status)
+if ! awk '
+  /github token for/ && /  grant / && /\+([^ ]*,)?actions:write([ ,]|$)/ &&
+    /(^|[ ,])pecheriere\/homebrew-tap([ ,]|$)/ { found = 1 }
+  END { exit !found }
+' <<< "$grants"; then
+  warden request github "$tap_repo" --extra-permissions actions:write --for 1h \
+    --goal "Start the Homebrew tap update for Buildpool $tag"
+fi
+
+tap_token=$(warden github token --repo "$tap_repo" --permissions actions:write)
+if [ -z "$tap_token" ]; then
+  echo "Warden did not return a tap token." >&2
+  exit 1
+fi
+GH_TOKEN="$tap_token" gh workflow run bump.yml --repo "$tap_repo" --ref main

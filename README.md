@@ -142,6 +142,12 @@ the formula update. Check the release workflow and the tap's
 before reporting the release as available via Brew. The tap can also run its
 bump immediately through the Actions UI or GitHub CLI.
 
+On a Mac enrolled with [Warden](https://github.com/pecheriere/warden),
+run `scripts/cut-release X.Y.Z --homebrew` to wait for GitHub publication
+and start the tap update in the same command. Warden requests approval if
+the Mac needs a tap grant with `actions:write`. To retry the tap handoff
+for an already-published release, run `scripts/notify-homebrew vX.Y.Z`.
+
 After the tap update merges, install with `brew install pecheriere/tap/buildpool`
 or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
 
