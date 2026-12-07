@@ -23,6 +23,7 @@ In plain words:
 
 - A Rust job using `cargo … --locked` can require `index.crates.io` and `static.crates.io` when its cache is empty. Buildpool scopes writable caches to the source path (`dagger.rs:201-203`), so a newly created worktree can start with an empty `CARGO_HOME`. A cache filled on the submitting machine is separate from the worker's cache.
 - A Dockerfile can require more hosts during image construction, such as an OS package archive or a toolchain download host. Keep those hosts on the build allowlist so commands executed from the resulting image use only the run allowlist.
+- Foreman's job allowlist comes from its repo permissions, which exclude GitHub. Its pinned Docker context downloads public release assets from `github.com` via `release-assets.githubusercontent.com` and also uses Ubuntu, PostgreSQL, Rust, Node, npm, and Python package sources. Give the controller a separate build allowlist for that trusted context and verify the complete list in the cold-image test. Keep the build credential out of the job environment.
 
 Without network access, a cold-cache dependency fetch can fail as a command exit. Require the network policy at submission (N1) and deploy deny-all enforcement with the allowlist.
 
