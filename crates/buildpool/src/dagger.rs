@@ -20,6 +20,17 @@ use tokio::{
 };
 
 const PRIVATE_FILES: &[&str] = &["**/.git", "**/.env", "**/.env.*", "**/.aws", "**/.ssh"];
+const BUILD_PROXY_SECRET: &str = "buildpool-egress-proxy";
+const PROXY_ENV: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
 
 fn private_files(root: &Path, internal_paths: &[PathBuf]) -> Result<Vec<String>> {
     let mut excludes: Vec<String> = PRIVATE_FILES
@@ -276,9 +287,9 @@ impl Session {
         let (secret_ids, policy) = if let Some(proxy) = &self.authorization.build {
             let id: String = self
                 .query_variables(
-                    "query($proxy: String!) { setSecret(name: \"buildpool-egress-proxy\", plaintext: $proxy) { id } }",
+                    "query($proxy: String!, $name: String!) { setSecret(name: $name, plaintext: $proxy) { id } }",
                     "/setSecret/id",
-                    &json!({"proxy": proxy.url()}),
+                    &json!({"proxy": proxy.url(), "name": BUILD_PROXY_SECRET}),
                 )
                 .await
                 .context("registering the worker proxy secret")?;
@@ -348,6 +359,24 @@ impl Session {
                 )
             }
         };
+        if self.authorization.build.is_some() {
+            // Dagger retains Docker build secret mounts on the returned container.
+            operations.push_str(&format!(
+                " withoutMount(path: {}) {{",
+                json!(format!("/run/secrets/{BUILD_PROXY_SECRET}"))
+            ));
+            pointer.push_str("/withoutMount");
+            depth += 1;
+        }
+        for name in PROXY_ENV {
+            operations.push_str(&format!(
+                " withoutEnvVariable(name: {}) {{ withoutSecretVariable(name: {}) {{",
+                json!(name),
+                json!(name)
+            ));
+            pointer.push_str("/withoutEnvVariable/withoutSecretVariable");
+            depth += 2;
+        }
         operations.push_str(&format!(" withDirectory(path: \"/workspace\", source: {}) {{ withWorkdir(path: \"/workspace\") {{", json!(source)));
         pointer.push_str("/withDirectory/withWorkdir");
         depth += 2;
