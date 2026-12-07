@@ -1,4 +1,6 @@
 default_platform = "linux/arm64"
+# Give timestamp-sensitive build artifacts their own cache for each source tree.
+source_scoped_caches = ["target"]
 
 [[workers]]
 name = "laptop"
