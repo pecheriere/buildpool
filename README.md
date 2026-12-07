@@ -53,6 +53,26 @@ LEFT JOIN attempts AS a USING (job_id)
 ORDER BY j.job_id DESC, a.number;
 ```
 
+## Job network permissions
+
+Workers must pass the isolation probe before a job starts. Upgrade the worker
+bootstrap and controller together. A local engine becomes eligible once it
+enforces the same rules as the EC2 workers.
+
+Jobs start with outbound network access blocked. Use repeated
+`--allow-host HOST` flags for HTTPS hosts the command can reach, or
+`--build-allow-host HOST` for a Dockerfile build. HTTP submissions include a
+`network` object with separate `run` and `build` policies.
+
+The controller's `[egress]` table names an absolute mode-0600 Ed25519 PEM key
+in `signing_key`. Keep it outside the controller's workspace root and any
+direct job's source or Docker context. Supply the corresponding public key to
+the worker bootstrap.
+If a Dockerfile needs HTTPS, declare `ARG BUILDPOOL_EGRESS_POLICY` before the
+download steps and consume it in those steps so the host policy is part of
+the cache key. Mount the `buildpool-egress-proxy` secret into `https_proxy`
+only for those steps.
+
 ## AWS lifecycle
 
 `[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport. Bootstrap each worker with `ops/worker/bootstrap.sh`, as EC2 user data. Reapply it only when the worker is idle and out of the controller config, because replacing the engine kills running jobs. A fleet's instances are replaced through the launch template, never reapplied in place. The engine listens only on the worker's loopback (`127.0.0.1:1234`).

@@ -1,5 +1,5 @@
 use super::{ControllerConfig, Database, JobEvent, JobView, Submission, database::Claimed};
-use crate::{Attempt, ContainerSource, JobResult, Pool, Stats, config::Config, queue::Ticket};
+use crate::{Attempt, ContainerSource, JobResult, Pool, Stats, queue::Ticket};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -72,13 +72,14 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(options.address).await?;
     let address = listener.local_addr()?;
     let database = Database::open(&options.database, &options.initial_config)?;
-    let config = Config::parse(&database.config()?.toml)?;
+    let config = database.config()?;
     let state = Arc::new(StateData {
         pool: RwLock::new(Arc::new(Pool::managed(
-            config,
+            &config.toml,
             database.clone(),
             options.dagger.clone(),
-        ))),
+            &root,
+        )?)),
         database,
         root,
         dagger: options.dagger,
@@ -301,7 +302,13 @@ async fn put_config(
     body: Result<Json<ControllerConfig>, JsonRejection>,
 ) -> ApiResult<Json<ControllerConfig>> {
     let Json(config) = body.map_err(rejected)?;
-    let validated = Config::parse(&config.toml).map_err(invalid)?;
+    let replacement = Pool::managed(
+        &config.toml,
+        state.database.clone(),
+        state.dagger.clone(),
+        &state.root,
+    )
+    .map_err(invalid)?;
     let mut pool = state.pool.write().await;
     let updated = state
         .database
@@ -312,11 +319,7 @@ async fn put_config(
                 "config version changed or jobs are still active".into(),
             )
         })?;
-    *pool = Arc::new(Pool::managed(
-        validated,
-        state.database.clone(),
-        state.dagger.clone(),
-    ));
+    *pool = Arc::new(replacement);
     Ok(Json(updated))
 }
 
@@ -495,14 +498,11 @@ slots = 1"#;
     async fn send(method: reqwest::Method, path: &str, body: &str) -> (StatusCode, String) {
         let dir = tempfile::tempdir().unwrap();
         let database = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
-        let pool = Pool::managed(
-            Config::parse(CONFIG).unwrap(),
-            database.clone(),
-            PathBuf::from("dagger"),
-        );
+        let root = dir.path().canonicalize().unwrap();
+        let pool = Pool::managed(CONFIG, database.clone(), PathBuf::from("dagger"), &root).unwrap();
         let state = Arc::new(StateData {
             database,
-            root: dir.path().canonicalize().unwrap(),
+            root,
             dagger: PathBuf::from("dagger"),
             pool: RwLock::new(Arc::new(pool)),
             token: TOKEN.into(),

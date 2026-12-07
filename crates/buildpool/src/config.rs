@@ -42,6 +42,20 @@ pub struct Config {
     pub aws: Option<AwsConfig>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EgressSettings {
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) signing_key: PathBuf,
+    #[serde(default = "egress_proxy")]
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) proxy: String,
+}
+
+fn egress_proxy() -> String {
+    "http://10.87.0.1:3128".to_owned()
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, Eq, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Market {
@@ -126,9 +140,22 @@ impl Config {
     }
 
     pub fn parse(contents: &str) -> Result<Self> {
-        let config: Self = toml::from_str(contents).context("parsing Buildpool configuration")?;
+        Self::parse_file(contents).map(|(pool, _)| pool)
+    }
+
+    pub(crate) fn parse_file(contents: &str) -> Result<(Self, Option<EgressSettings>)> {
+        let mut table: toml::Table =
+            toml::from_str(contents).context("parsing Buildpool configuration")?;
+        let egress = table
+            .remove("egress")
+            .map(toml::Value::try_into)
+            .transpose()
+            .context("parsing Buildpool egress settings")?;
+        let config: Self = toml::Value::Table(table)
+            .try_into()
+            .context("parsing Buildpool configuration")?;
         config.validate()?;
-        Ok(config)
+        Ok((config, egress))
     }
 
     pub(crate) fn validate(&self) -> Result<()> {

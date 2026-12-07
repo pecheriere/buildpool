@@ -1,5 +1,12 @@
 default_platform = "linux/arm64"
 
+# An isolated worker only accepts HTTPS hosts a job explicitly lists.
+# Set an absolute path to the controller's mode-0600 Ed25519 private key.
+# [egress]
+# signing_key = "/var/lib/buildpool/egress.pem"
+# proxy = "http://10.87.0.1:3128"
+
+# A local worker must enforce the same network isolation policy as EC2.
 [[workers]]
 name = "laptop"
 provider = "mac"
