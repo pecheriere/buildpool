@@ -35,9 +35,42 @@ check_dns() {
     printf 'dns=%s\n' "$result"
 }
 
-check_tcp internet 1.1.1.1 443 &
-check_tcp engine 10.87.0.1 1234 &
-check_tcp ssh 10.87.0.1 22 &
-check_tcp metadata 169.254.169.254 80 &
-check_dns &
-wait
+check() {
+    case "$1" in
+        internet) check_tcp internet 1.1.1.1 443 ;;
+        engine) check_tcp engine 10.87.0.1 1234 ;;
+        ssh) check_tcp ssh 10.87.0.1 22 ;;
+        metadata) check_tcp metadata 169.254.169.254 80 ;;
+        dns) check_dns ;;
+    esac
+}
+
+results=$(
+    for probe in internet engine ssh metadata dns; do
+        check "$probe" &
+    done
+    wait
+)
+
+# Linux can rate-limit the ICMP replies to concurrent probes. Retry only
+# when there was a timeout and every other result was a positive reject.
+retry=no
+while IFS='=' read -r probe outcome; do
+    case "$outcome" in
+        timeout) retry=yes ;;
+        rejected) ;;
+        *) retry=no; break ;;
+    esac
+done <<EOF
+$results
+EOF
+
+if [ "$retry" = yes ]; then
+    for probe in internet engine ssh metadata; do
+        check "$probe"
+        sleep 1
+    done
+    check dns
+else
+    printf '%s\n' "$results"
+fi
