@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 
 EGRESS_TAG='v0.2.1'
-EGRESS_SHA256=''
+EGRESS_SHA256='eb7042dda442106aae8f7d7b14352893a4efe55d640f728e28a03baa7bee4543'
 if [[ ! "$EGRESS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
   echo 'the worker needs a verified egress release digest' >&2
   exit 1
@@ -207,6 +207,8 @@ systemctl enable buildpool-firewall
 systemctl restart buildpool-firewall
 sysctl --system >/dev/null
 systemctl restart systemd-resolved
+# A controlled reapply can follow a recent Docker start or rollback.
+systemctl reset-failed docker.service docker.socket
 systemctl restart docker
 
 # 4. Replace the engine, keeping its cache volume.
