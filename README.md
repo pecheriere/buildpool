@@ -135,21 +135,12 @@ run of the Release Buildpool workflow on `main` exercises the build matrix witho
 publishing.
 
 GitHub builds and smoke-tests every archive, attests the files and SHA-256
-manifest, and publishes the signed tag as a release. The release workflow then
-starts the Homebrew tap's update. The tap also checks published releases on its
-hourly schedule. It verifies the signed tag and attested checksums and runs
-install tests before merging the formula update. Check the release workflow and
-the tap's
+manifest, and publishes the signed tag as a release. The Homebrew tap checks
+published releases on its hourly schedule and runs install tests before merging
+the formula update. Check the release workflow and the tap's
 [`bump` workflow](https://github.com/pecheriere/homebrew-tap/actions/workflows/bump.yml)
-before reporting the release as available via Brew.
-
-For one-time setup, install a GitHub App on `pecheriere/homebrew-tap` only
-and grant it Actions read and write access. In Buildpool's
-`homebrew-dispatch` Actions environment, allow `v*` tags and set
-`HOMEBREW_DISPATCH_APP_CLIENT_ID` as an environment variable and
-`HOMEBREW_DISPATCH_APP_PRIVATE_KEY` as an environment secret. The release
-workflow uses a short-lived App token to dispatch the tap workflow after
-publishing the GitHub Release.
+before reporting the release as available via Brew. The tap can also run its
+bump immediately through the Actions UI or GitHub CLI.
 
 After the tap update merges, install with `brew install pecheriere/tap/buildpool`
 or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
