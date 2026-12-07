@@ -15,6 +15,8 @@ mod engine;
 #[cfg(feature = "engine")]
 mod fleet;
 mod history;
+#[cfg(any(feature = "engine", test))]
+mod isolation;
 mod job;
 #[cfg(feature = "engine")]
 mod queue;

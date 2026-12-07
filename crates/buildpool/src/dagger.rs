@@ -1,4 +1,6 @@
-use crate::{ContainerSource, Job, JobResult, Output, Timing, Worker, queue::milliseconds};
+use crate::{
+    ContainerSource, Job, JobResult, Output, Timing, Worker, isolation, queue::milliseconds,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -197,6 +199,33 @@ impl Session {
 
     async fn query<T: DeserializeOwned>(&self, query: &str, key: &str) -> Result<T> {
         self.client.query(query, key).await
+    }
+
+    pub(crate) async fn probe_isolation(&self, worker: &Worker) -> Result<()> {
+        let run = tempfile::Builder::new().prefix("isolation-").tempdir()?;
+        let nonce = run
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("creating isolation probe nonce")?;
+        let query = format!(
+            "{{ container(platform: {}) {{ from(address: {}) {{ \
+             withEnvVariable(name: \"BUILDPOOL_ISOLATION_PROBE\", value: {}) {{ \
+             withExec(args: {}, expect: ANY) {{ id exitCode stdout stderr }} }} }} }} }}",
+            json!(worker.platform),
+            json!(isolation::IMAGE),
+            json!(nonce),
+            json!(["sh", "-c", isolation::SCRIPT]),
+        );
+        let result: ExecResult = self
+            .query(&query, "/container/from/withEnvVariable/withExec")
+            .await
+            .context("running worker isolation probe")?;
+        ensure!(
+            result.exit_code == 0 && result.stderr.is_empty(),
+            "worker isolation probe did not complete cleanly"
+        );
+        isolation::verify(&result.stdout)
     }
 
     pub(crate) async fn execute(

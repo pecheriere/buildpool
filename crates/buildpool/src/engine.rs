@@ -486,6 +486,7 @@ impl Pool {
             }
         }
         let session = Session::open(&self.dagger, &slot.worker, source, job_id, attempt).await?;
+        session.probe_isolation(&slot.worker).await?;
         Ok(Connected {
             session,
             _tunnel: tunnel,
