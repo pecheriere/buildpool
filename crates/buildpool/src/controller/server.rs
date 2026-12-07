@@ -1,4 +1,7 @@
-use super::{ControllerConfig, Database, JobEvent, JobView, Submission, database::Claimed};
+use super::{
+    ControllerCapacity, ControllerConfig, Database, JobEvent, JobView, Submission,
+    database::Claimed,
+};
 use crate::{Attempt, ContainerSource, JobResult, Pool, Stats, queue::Ticket};
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -45,6 +48,7 @@ struct StateData {
     root: PathBuf,
     dagger: PathBuf,
     pool: RwLock<Arc<Pool>>,
+    max_in_flight: Mutex<NonZeroUsize>,
     token: String,
     shutdown: CancellationToken,
     active: Mutex<HashMap<i64, CancellationToken>>,
@@ -73,6 +77,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
     let address = listener.local_addr()?;
     let database = Database::open(&options.database, &options.initial_config)?;
     let config = database.config()?;
+    let max_in_flight = database.max_in_flight()?.unwrap_or(options.max_in_flight);
     let state = Arc::new(StateData {
         pool: RwLock::new(Arc::new(Pool::managed(
             &config.toml,
@@ -81,6 +86,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
             &root,
         )?)),
         database,
+        max_in_flight: Mutex::new(max_in_flight),
         root,
         dagger: options.dagger,
         token: options.token,
@@ -99,7 +105,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
         }
     });
     let scheduler = async {
-        let result = schedule(state.clone(), options.max_in_flight.get()).await;
+        let result = schedule(state.clone()).await;
         state.shutdown.cancel();
         result
     };
@@ -127,6 +133,7 @@ fn router(state: App) -> Router {
         .route("/v1/jobs/{id}/attempts", get(attempts))
         .route("/v1/stats", get(stats))
         .route("/v1/config", get(get_config).put(put_config))
+        .route("/v1/capacity", get(get_capacity).put(put_capacity))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
@@ -293,6 +300,23 @@ fn unavailable() -> ApiError {
     )
 }
 
+async fn get_capacity(State(state): State<App>) -> ApiResult<Json<ControllerCapacity>> {
+    let max_in_flight = *state.max_in_flight.lock().map_err(|_| unavailable())?;
+    Ok(Json(ControllerCapacity { max_in_flight }))
+}
+
+async fn put_capacity(
+    State(state): State<App>,
+    body: Result<Json<ControllerCapacity>, JsonRejection>,
+) -> ApiResult<Json<ControllerCapacity>> {
+    let Json(capacity) = body.map_err(rejected)?;
+    let mut limit = state.max_in_flight.lock().map_err(|_| unavailable())?;
+    state.database.set_max_in_flight(capacity.max_in_flight)?;
+    *limit = capacity.max_in_flight;
+    state.database.notify().notify_waiters();
+    Ok(Json(capacity))
+}
+
 async fn get_config(State(state): State<App>) -> ApiResult<Json<ControllerConfig>> {
     Ok(Json(state.database.config()?))
 }
@@ -410,12 +434,25 @@ async fn next_event(mut watch: Watch) -> Option<(std::result::Result<Event, Infa
     }
 }
 
-async fn schedule(state: App, limit: usize) -> Result<()> {
+fn claim_with_capacity(state: &StateData, in_flight: usize) -> Result<Option<Claimed>> {
+    // Hold the same lock as the API writer so a lower limit takes effect
+    // before the next claim. Existing work can finish under the new limit.
+    let limit = state
+        .max_in_flight
+        .lock()
+        .map_err(|_| anyhow::anyhow!("controller capacity lock poisoned"))?;
+    if in_flight >= limit.get() {
+        return Ok(None);
+    }
+    state.database.claim()
+}
+
+async fn schedule(state: App) -> Result<()> {
     let mut jobs = FuturesUnordered::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
-        while jobs.len() < limit && !state.shutdown.is_cancelled() {
-            let Some(claim) = state.database.claim()? else {
+        while !state.shutdown.is_cancelled() {
+            let Some(claim) = claim_with_capacity(&state, jobs.len())? else {
                 break;
             };
             let token = state.shutdown.child_token();
@@ -495,20 +532,37 @@ platform = "linux/amd64"
 slots = 1"#;
     const TOKEN: &str = "test-token-with-enough-characters";
 
-    async fn send(method: reqwest::Method, path: &str, body: &str) -> (StatusCode, String) {
-        let dir = tempfile::tempdir().unwrap();
-        let database = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
-        let root = dir.path().canonicalize().unwrap();
+    fn test_state(root: &FsPath) -> App {
+        let root = root.canonicalize().unwrap();
+        let database = Database::open(&root.join("controller.sqlite"), CONFIG).unwrap();
         let pool = Pool::managed(CONFIG, database.clone(), PathBuf::from("dagger"), &root).unwrap();
-        let state = Arc::new(StateData {
+        let max_in_flight = database
+            .max_in_flight()
+            .unwrap()
+            .unwrap_or(NonZeroUsize::MIN);
+        Arc::new(StateData {
             database,
             root,
             dagger: PathBuf::from("dagger"),
             pool: RwLock::new(Arc::new(pool)),
+            max_in_flight: Mutex::new(max_in_flight),
             token: TOKEN.into(),
             shutdown: CancellationToken::new(),
             active: Mutex::new(HashMap::new()),
-        });
+        })
+    }
+
+    async fn send(method: reqwest::Method, path: &str, body: &str) -> (StatusCode, String) {
+        let dir = tempfile::tempdir().unwrap();
+        send_to(test_state(dir.path()), method, path, body).await
+    }
+
+    async fn send_to(
+        state: App,
+        method: reqwest::Method,
+        path: &str,
+        body: &str,
+    ) -> (StatusCode, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -528,6 +582,7 @@ slots = 1"#;
         let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
         let text = response.text().await.unwrap();
         server.abort();
+        let _ = server.await;
         (status, text)
     }
 
@@ -549,5 +604,100 @@ slots = 1"#;
         let (status, text) = send(reqwest::Method::PUT, "/v1/config", r#"{"version":1}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(reason(&text).contains("toml"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn capacity_changes_immediately_without_interrupting_claimed_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let submission = serde_json::json!({
+            "job": {
+                "source": dir.path().join("source"),
+                "container": {"kind":"image", "value":"alpine"},
+                "argv": ["true"], "env": {}, "exclude": [], "caches": {},
+                "output": null, "fresh": false,
+                "network": {"run":{"kind":"none"}, "build":{"kind":"none"}}
+            }
+        })
+        .to_string();
+        std::fs::create_dir(dir.path().join("source")).unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let (status, body) = send_to(
+                state.clone(),
+                reqwest::Method::POST,
+                "/v1/jobs",
+                &submission,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            ids.push(serde_json::from_str::<JobView>(&body).unwrap().id);
+        }
+        assert_eq!(claim_with_capacity(&state, 0).unwrap().unwrap().id, ids[0]);
+        assert!(claim_with_capacity(&state, 1).unwrap().is_none());
+
+        let (status, _) = send_to(
+            state.clone(),
+            reqwest::Method::PUT,
+            "/v1/capacity",
+            r#"{"max_in_flight":2}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(claim_with_capacity(&state, 1).unwrap().unwrap().id, ids[1]);
+        assert!(claim_with_capacity(&state, 2).unwrap().is_none());
+
+        let (status, _) = send_to(
+            state.clone(),
+            reqwest::Method::PUT,
+            "/v1/capacity",
+            r#"{"max_in_flight":1}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(claim_with_capacity(&state, 2).unwrap().is_none());
+        assert_eq!(
+            state.database.job(ids[0]).unwrap().unwrap().status,
+            "scheduling"
+        );
+        assert_eq!(
+            state.database.job(ids[1]).unwrap().unwrap().status,
+            "scheduling"
+        );
+        assert_eq!(
+            state.database.job(ids[2]).unwrap().unwrap().status,
+            "queued"
+        );
+        assert_eq!(state.database.config().unwrap().version, 1);
+    }
+
+    #[tokio::test]
+    async fn capacity_is_saved_and_zero_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let endpoint = "/v1/capacity";
+        let (status, _) = send_to(
+            state.clone(),
+            reqwest::Method::PUT,
+            endpoint,
+            r#"{"max_in_flight":7}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = send_to(
+            state.clone(),
+            reqwest::Method::PUT,
+            endpoint,
+            r#"{"max_in_flight":0}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        drop(state);
+
+        let (status, body) =
+            send_to(test_state(dir.path()), reqwest::Method::GET, endpoint, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let capacity: ControllerCapacity = serde_json::from_str(&body).unwrap();
+        assert_eq!(capacity.max_in_flight.get(), 7);
     }
 }

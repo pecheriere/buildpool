@@ -1,4 +1,4 @@
-use super::{ControllerConfig, JobView, Submission};
+use super::{ControllerCapacity, ControllerConfig, JobView, Submission};
 use crate::{Attempt, JobResult, Stats};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, Url};
@@ -116,6 +116,18 @@ impl Client {
             None::<&()>,
         )
         .await
+    }
+
+    pub async fn capacity(&self) -> Result<ControllerCapacity> {
+        self.request(Method::GET, "/v1/capacity", None::<&()>).await
+    }
+
+    pub async fn replace_capacity(
+        &self,
+        capacity: &ControllerCapacity,
+    ) -> Result<ControllerCapacity> {
+        self.request(Method::PUT, "/v1/capacity", Some(capacity))
+            .await
     }
 
     pub async fn config(&self) -> Result<ControllerConfig> {
