@@ -406,41 +406,40 @@ impl Pool {
         let mut refreshed = false;
         loop {
             let now = Instant::now();
-            let probes =
-                stream::iter(
-                    candidates
-                        .iter()
-                        .filter(|candidate| {
-                            errors
-                                .get(&candidate.worker.name)
-                                .is_none_or(|(until, _)| now >= *until)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>(),
+            let probes = stream::iter(
+                candidates
+                    .iter()
+                    .filter(|candidate| {
+                        errors
+                            .get(&candidate.worker.name)
+                            .is_none_or(|(until, _)| now >= *until)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+            .map(|candidate| async move {
+                let Some(slot) = self.slots.try_acquire(&candidate.worker)? else {
+                    return Ok(None);
+                };
+                let budget = deadline.saturating_duration_since(Instant::now());
+                let name = candidate.worker.name.clone();
+                let connected = timeout(
+                    budget,
+                    self.connect(
+                        slot,
+                        candidate.target,
+                        job,
+                        &ticket.id,
+                        attempt,
+                        job_timeout,
+                    ),
                 )
-                .map(|candidate| async move {
-                    let Some(slot) = self.slots.try_acquire(&candidate.worker)? else {
-                        return Ok(None);
-                    };
-                    let budget = deadline.saturating_duration_since(Instant::now());
-                    let name = candidate.worker.name.clone();
-                    let connected = timeout(
-                        budget,
-                        self.connect(
-                            slot,
-                            candidate.target,
-                            job,
-                            &ticket.id,
-                            attempt,
-                            job_timeout,
-                        ),
-                    )
-                    .await
-                    .context("worker readiness timed out")
-                    .and_then(|result| result);
-                    Ok::<_, anyhow::Error>(Some((name, connected)))
-                })
-                .buffer_unordered(8);
+                .await
+                .context("worker readiness timed out")
+                .and_then(|result| result);
+                Ok::<_, anyhow::Error>(Some((name, connected)))
+            })
+            .buffer_unordered(8);
             tokio::pin!(probes);
             while let Some(result) = probes.next().await {
                 let Some((name, connected)) = result? else {
