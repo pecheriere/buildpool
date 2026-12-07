@@ -230,6 +230,9 @@ impl Aws {
             {
                 on_notice(&event.detail.instance)?;
             }
+        }
+        // Commit all drains before acknowledging any message in the batch.
+        for message in result.messages() {
             if let Some(handle) = message.receipt_handle() {
                 self.sqs
                     .delete_message()

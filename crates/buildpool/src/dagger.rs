@@ -338,7 +338,7 @@ impl Session {
             let export = Instant::now();
             let outcome = self.export(&result.id, output).await;
             timing.export_ms = Some(milliseconds(export.elapsed()));
-            outcome?;
+            outcome.context(OutputExportFailed)?;
         }
         Ok(JobResult {
             worker: worker.name.clone(),
@@ -409,6 +409,17 @@ impl Session {
         Ok(())
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct OutputExportFailed;
+
+impl std::fmt::Display for OutputExportFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("exporting output after command completion")
+    }
+}
+
+impl std::error::Error for OutputExportFailed {}
 
 #[derive(serde::Deserialize)]
 struct ImportedSource {

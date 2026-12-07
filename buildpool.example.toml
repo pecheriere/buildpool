@@ -35,8 +35,8 @@ engine = "tcp://127.0.0.1:23491"
 # group = "buildpool-spot"
 # market = "spot"
 # platform = "linux/amd64"
-# slots_per_instance = 4
-# max_instances = 4
+# slots_per_instance = 2
+# max_instances = 2
 # idle_seconds = 900
 # scale_after_seconds = 20
 #
@@ -48,4 +48,5 @@ engine = "tcp://127.0.0.1:23491"
 # slots_per_instance = 4
 # max_instances = 1
 # idle_seconds = 300
+# After this many seconds, an opted-in job may use this fleet if no Spot slot is ready.
 # fallback_after_seconds = 60

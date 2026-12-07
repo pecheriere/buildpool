@@ -22,6 +22,8 @@ pub(crate) struct Target {
     pub market: Market,
     pub port: u16,
     pub capacity_requested_ms: Option<u64>,
+    #[serde(default)]
+    pub fallback_after_seconds: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -40,6 +42,23 @@ pub(crate) fn supports(config: &AwsConfig, request: &Request) -> bool {
                 fleet.platform == request.platform
                     && (fleet.market == Market::OnDemand || request.spot)
             }))
+}
+
+pub(crate) fn spot_first(config: &AwsConfig, request: &Request) -> bool {
+    request.spot
+        && request.needs_aws()
+        && config
+            .fleets
+            .iter()
+            .any(|fleet| fleet.market == Market::Spot && fleet.platform == request.platform)
+}
+
+pub(crate) fn allows_on_demand(
+    request: &Request,
+    spot_first: bool,
+    fallback_after_seconds: Option<u64>,
+) -> bool {
+    !spot_first || fallback_after_seconds.is_some_and(|delay| request.age_seconds() >= delay)
 }
 
 struct AwsView<'a> {
@@ -107,6 +126,7 @@ fn candidate(
     port: u16,
     slots: &Slots,
     owner: &str,
+    fallback_after_seconds: Option<u64>,
 ) -> Result<Option<Candidate>> {
     if slots.worker_flags(&worker.name)?.0 {
         return Ok(None);
@@ -117,6 +137,7 @@ fn candidate(
             id: id.into(),
             market,
             port,
+            fallback_after_seconds,
             capacity_requested_ms: slots.state(&format!("capacity-{owner}"))?,
         }),
     }))
@@ -209,10 +230,11 @@ fn assign(
             .filter(|(i, (fleet, _))| {
                 fleet.market == Market::OnDemand
                     && fleet.platform == request.platform
-                    && (group_choices.is_empty()
-                        || fleet
-                            .fallback_after_seconds
-                            .is_some_and(|delay| request.age_seconds() >= delay))
+                    && allows_on_demand(
+                        request,
+                        !group_choices.is_empty(),
+                        fleet.fallback_after_seconds,
+                    )
                     && capacities[*i].ceiling > 0
             })
             .map(|(i, _)| i);
@@ -281,11 +303,11 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         return Ok(inventory);
     }
 
-    let view = inspect(config, aws).await?;
     if let Some(queue) = &config.interruption_queue {
         aws.notices(queue, |id| slots.mark_draining(&format!("ec2-{id}")))
             .await?;
     }
+    let view = inspect(config, aws).await?;
     let requests = slots.pending()?;
     let capacities = view
         .fleets
@@ -339,7 +361,13 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             aws.start(&instance.instance_id).await?;
             slots.save_state(&format!("capacity-{}", instance.name), &requested)?;
         } else if *state == InstanceState::Running {
-            if retire_idle(slots, &worker, instance.idle_seconds, &requests)? {
+            if retire_idle(
+                slots,
+                &worker,
+                instance.idle_seconds,
+                &requests,
+                |request| allows_on_demand(request, spot_first(config, request), None),
+            )? {
                 aws.stop(&instance.instance_id).await?;
                 continue;
             }
@@ -350,6 +378,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
                 instance.port.get(),
                 slots,
                 &instance.name,
+                None,
             )?);
         }
     }
@@ -369,7 +398,17 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             if !scaling_out
                 && !removed
                 && group.desired > group.min
-                && retire_idle(slots, &worker, fleet.idle_seconds, &requests)?
+                && retire_idle(slots, &worker, fleet.idle_seconds, &requests, |request| {
+                    if fleet.market == Market::Spot {
+                        request.spot
+                    } else {
+                        allows_on_demand(
+                            request,
+                            spot_first(config, request),
+                            fleet.fallback_after_seconds,
+                        )
+                    }
+                })?
             {
                 aws.retire(&member.id).await?;
                 removed = true;
@@ -382,6 +421,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
                 fleet.port.get(),
                 slots,
                 &fleet.name,
+                fleet.fallback_after_seconds,
             )?);
         }
     }
@@ -399,6 +439,7 @@ fn retire_idle(
     worker: &Worker,
     idle: Option<u64>,
     requests: &[Request],
+    allows_market: impl Fn(&Request) -> bool,
 ) -> Result<bool> {
     let Some(seconds) = idle else {
         return Ok(false);
@@ -410,14 +451,9 @@ fn retire_idle(
     if draining {
         return Ok(retiring);
     }
-    if requests
-        .iter()
-        .any(|request| request.platform == worker.platform)
-        || slots
-            .pending()?
-            .iter()
-            .any(|request| request.platform == worker.platform)
-    {
+    let compatible =
+        |request: &Request| request.platform == worker.platform && allows_market(request);
+    if requests.iter().any(compatible) || slots.pending()?.iter().any(compatible) {
         slots.reset_idle(&worker.name)?;
         return Ok(false);
     }
@@ -490,6 +526,115 @@ mod tests {
         assert_eq!(demand(&view), [0, 1]);
         view.instances[1].1 = InstanceState::Running;
         assert_eq!(demand(&view), [0, 1]);
+    }
+
+    #[test]
+    fn spot_demand_prefers_ready_capacity_and_waits_to_use_fallback() {
+        let config = crate::Config::parse(
+            r#"default_platform = "linux/amd64"
+[aws]
+region = "us-east-2"
+[[aws.fleets]]
+name = "fallback"
+group = "test-on-demand"
+market = "on-demand"
+platform = "linux/amd64"
+slots_per_instance = 1
+max_instances = 1
+fallback_after_seconds = 60
+[[aws.fleets]]
+name = "spot"
+group = "test-spot"
+market = "spot"
+platform = "linux/amd64"
+slots_per_instance = 1
+max_instances = 1"#,
+        )
+        .unwrap()
+        .aws
+        .unwrap();
+        let view = AwsView {
+            instances: vec![],
+            fleets: config
+                .fleets
+                .iter()
+                .map(|fleet| {
+                    (
+                        fleet,
+                        Group {
+                            desired: 1,
+                            min: 0,
+                            max: 1,
+                            members: vec![],
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let mut request = Request {
+            platform: "linux/amd64".into(),
+            provider: Some(Provider::Aws),
+            spot: true,
+            submitted_ms: now_ms(),
+        };
+        let ready = Capacity {
+            desired: 1,
+            ready: 1,
+            busy_slots: 0,
+            draining_slots: 0,
+            slots: 1,
+            floor: 0,
+            ceiling: 1,
+        };
+        let booting = Capacity { ready: 0, ..ready };
+        let demand = |request: &Request, spot: Capacity| {
+            assign(std::slice::from_ref(request), &view, &[], &[ready, spot])
+                .1
+                .into_iter()
+                .map(|demand| demand.count)
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(demand(&request, ready), [0, 1]);
+        assert_eq!(demand(&request, booting), [0, 1]);
+        request.submitted_ms = now_ms().saturating_sub(61_000);
+        assert_eq!(demand(&request, ready), [0, 1]);
+        assert_eq!(demand(&request, booting), [1, 0]);
+        request.spot = false;
+        assert_eq!(demand(&request, ready), [1, 0]);
+    }
+
+    #[test]
+    fn idle_retirement_and_aws_drain_preserve_active_leases() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = r#"default_platform = "linux/amd64"
+[[workers]]
+name = "test-engine"
+provider = "aws"
+platform = "linux/amd64"
+slots = 2
+engine = "tcp://127.0.0.1:1234""#;
+        let worker = crate::Config::parse(config).unwrap().workers.remove(0);
+        let slots = Slots::Sqlite(
+            crate::controller::Database::open(&directory.path().join("test.sqlite"), config)
+                .unwrap(),
+        );
+        let lease = slots.try_acquire(&worker).unwrap().unwrap();
+        let eligible = |_: &Request| true;
+        assert!(!retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
+
+        slots.mark_draining(&worker.name).unwrap();
+        assert_eq!(slots.occupied(&worker).unwrap(), 1);
+        assert!(slots.try_acquire(&worker).unwrap().is_none());
+        drop(lease);
+        assert_eq!(slots.occupied(&worker).unwrap(), 0);
+        assert!(!retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
+        assert_eq!(slots.worker_flags(&worker.name).unwrap(), (true, false));
+
+        slots.clear_draining(&worker.name).unwrap();
+        assert!(retire_idle(&slots, &worker, Some(0), &[], eligible).unwrap());
+        assert_eq!(slots.worker_flags(&worker.name).unwrap(), (true, true));
+        assert!(slots.try_acquire(&worker).unwrap().is_none());
     }
 
     #[test]
