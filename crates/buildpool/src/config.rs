@@ -37,6 +37,9 @@ pub struct Worker {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub default_platform: String,
+    /// Cache names that must only be reused with the same imported source tree.
+    #[serde(default)]
+    pub source_scoped_caches: HashSet<String>,
     #[serde(default)]
     pub workers: Vec<Worker>,
     pub aws: Option<AwsConfig>,
@@ -162,6 +165,10 @@ impl Config {
         ensure!(
             !self.default_platform.is_empty(),
             "default_platform is empty"
+        );
+        ensure!(
+            !self.source_scoped_caches.contains(""),
+            "source_scoped_caches contains an empty cache name"
         );
         ensure!(
             !self.workers.is_empty()

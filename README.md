@@ -106,13 +106,17 @@ buildpool run --source . --platform linux/amd64 --image rust:1.99.1-bookworm \
   -- cargo build --locked
 ```
 
-A named writable cache is keyed by the canonical source path and Linux platform. It persists across edits in one worktree. Distinct worktrees receive distinct cache volumes, which also means they have different action inputs when you enable those volumes. Use a regular file outside the mutable cache when exporting a build result. For example, a build wrapper can copy a binary to `/workspace/build-result`, then pass `--output build-result --out /path/to/new/file`.
+A named writable cache is keyed by the canonical source path and Linux platform. By default it persists across edits in one worktree. Distinct worktrees receive distinct cache volumes, which also means they have different action inputs when you enable those volumes. Use a regular file outside the mutable cache when exporting a build result. For example, a build wrapper can copy a binary to `/workspace/build-result`, then pass `--output build-result --out /path/to/new/file`.
+
+Set `source_scoped_caches = ["target"]` at the top level of the pool configuration to give the cache named `target` a separate volume for each imported source tree and mount path. This prevents timestamp-based build tools such as Cargo from reusing artifacts for different input bytes when Dagger serves a restored tree with older file timestamps. An exact return to a previous tree can reuse its own artifacts if the worker still has them. Each distinct tree can create another volume on the worker. Keep content-keyed caches such as `sccache` and package downloads shared across edits by leaving their names out of the list. `--fresh` controls command replay and still lets the command use its mounted caches.
 
 A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes. Source uploads from other submitting machines are follow-on work.
 
 ## CI integration
 
 Submit a checkout using the CLI or the Rust controller client. Start the controller on a machine that can read the checkout. Define the job's toolchain in a Dockerfile and cache dependencies in worktree-scoped writable volumes. See [Build, test, and CI integration](DESIGN.md#build-test-and-ci-integration).
+
+For Foreman installations that mount Cargo's target directory as the cache named `target`, include `source_scoped_caches = ["target"]` in the controller's active configuration. Drain the queue and let active jobs finish before restarting an existing controller with the updated binary. Then add the setting to its current config and apply it with `buildpool config apply`. Slot, check, and CI submissions can keep their existing cache names.
 
 ## Rust client
 
@@ -121,6 +125,8 @@ Use `buildpool::controller::Client` with a Buildpool dependency that sets `defau
 ## Development
 
 Build and test this workspace on the dedicated AWS test instance. Use the pinned Dagger v0.21.12 client and engine for the initial adapter. Run `cargo test --workspace --locked` and `cargo build --workspace --locked` there. The job command accepts any language or tool supported by the selected image.
+
+With the test engine listening on `127.0.0.1:1234`, run `bash tests/dagger-cache-freshness.sh /path/to/buildpool tcp://127.0.0.1:1234` to check source restoration and cache reuse through the controller.
 
 See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.md](AGENTS.md) for repository and verification instructions.
 
@@ -161,6 +167,12 @@ the formula update. Check the release workflow and the tap's
 [`bump` workflow](https://github.com/pecheriere/homebrew-tap/actions/workflows/bump.yml)
 before reporting the release as available via Brew. The tap can also run its
 bump immediately through the Actions UI or GitHub CLI.
+
+On a Mac enrolled with [Warden](https://github.com/pecheriere/warden),
+run `scripts/cut-release X.Y.Z --homebrew` to wait for GitHub publication
+and start the tap update in the same command. Warden requests approval if
+the Mac needs a tap grant with `actions:write`. To retry the tap handoff
+for an already-published release, run `scripts/notify-homebrew vX.Y.Z`.
 
 After the tap update merges, install with `brew install pecheriere/tap/buildpool`
 or update an existing install with `brew upgrade pecheriere/tap/buildpool`.

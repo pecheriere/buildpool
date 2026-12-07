@@ -295,7 +295,17 @@ impl Pool {
                 Ok(()) => tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
-                    outcome = timeout(options.timeout, session.execute(&job, &slot.worker, slot.number, &mut report.timing, &internal_paths)) => Some(outcome),
+                    outcome = timeout(
+                        options.timeout,
+                        session.execute(
+                            &job,
+                            &slot.worker,
+                            slot.number,
+                            &mut report.timing,
+                            &internal_paths,
+                            &self.config.source_scoped_caches,
+                        ),
+                    ) => Some(outcome),
                 },
                 Err(error) => Some(Ok(Err(error))),
             };
