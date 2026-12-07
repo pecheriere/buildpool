@@ -69,12 +69,12 @@ resolver_rules() {
 
 cat >/etc/buildpool/buildpool.nft <<EOF
 destroy table inet buildpool
+destroy table bridge buildpool
 
 table inet buildpool {
   chain input {
     type filter hook input priority filter - 10;
     iifname "dagger0" ct state established,related accept
-    iifname "dagger0" meta l4proto { tcp, udp } th dport 53 accept
     iifname "dagger0" ip daddr 10.87.0.1 tcp dport 3128 accept
     iifname "dagger0" counter reject with icmpx admin-prohibited
   }
@@ -86,12 +86,8 @@ table inet buildpool {
     iifname "dagger0" ip daddr 100.64.0.0/10 counter reject with icmpx admin-prohibited
     iifname "dagger0" oifname "tailscale0" counter reject with icmpx admin-prohibited
     iifname "dagger0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } ip daddr != 10.87.0.0/16 counter reject with icmpx admin-prohibited
+    iifname "dagger0" counter reject with icmpx admin-prohibited
     ct state established,related accept
-    iifname "dagger0" oifname != "dagger0" accept
-    # If br_netfilter is loaded, allow bridged job-to-job frames in this chain
-    # until full job isolation is enabled. Otherwise this rule matches only
-    # hairpinned traffic, which the bridge already passes.
-    iifname "dagger0" oifname "dagger0" accept
   }
 
   chain loopback {
@@ -110,6 +106,13 @@ $(resolver_rules)
     oifname "tailscale0" counter reject with icmpx admin-prohibited
     ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } counter reject with icmpx admin-prohibited
     ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10 } counter reject with icmpx admin-prohibited
+  }
+}
+
+table bridge buildpool {
+  chain forward {
+    type filter hook forward priority filter - 10;
+    meta ibrname "dagger0" counter drop
   }
 }
 EOF
