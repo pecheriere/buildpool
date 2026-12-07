@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     num::NonZeroU16,
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -206,6 +207,7 @@ impl Session {
         slot: u16,
         timing: &mut Timing,
         internal_paths: &[PathBuf],
+        source_scoped_caches: &HashSet<String>,
     ) -> Result<JobResult> {
         let mut excludes = job.exclude.clone();
         excludes.extend([
@@ -214,19 +216,28 @@ impl Session {
             "**/.buildpool-export-*".into(),
         ]);
         excludes.extend(private_files(&job.source, internal_paths)?);
+        let fields = if job
+            .caches
+            .keys()
+            .any(|name| source_scoped_caches.contains(name))
+        {
+            "id digest"
+        } else {
+            "id"
+        };
         let sync = Instant::now();
         let source = self
             .query(
                 &format!(
-                    "{{ host {{ directory(path: {}, exclude: {}, gitignore: true) {{ id }} }} }}",
+                    "{{ host {{ directory(path: {}, exclude: {}, gitignore: true) {{ {fields} }} }} }}",
                     json!(job.source.to_str().context("source path must be UTF-8")?),
                     json!(excludes),
                 ),
-                "/host/directory/id",
+                "/host/directory",
             )
             .await;
         timing.source_sync_ms = Some(milliseconds(sync.elapsed()));
-        let source: String = source?;
+        let source: ImportedSource = source?;
         let (mut operations, mut pointer, mut depth) = match &job.container {
             ContainerSource::Image(image) => (
                 format!(
@@ -253,7 +264,7 @@ impl Session {
                 )
             }
         };
-        operations.push_str(&format!(" withDirectory(path: \"/workspace\", source: {}) {{ withWorkdir(path: \"/workspace\") {{", json!(source)));
+        operations.push_str(&format!(" withDirectory(path: \"/workspace\", source: {}) {{ withWorkdir(path: \"/workspace\") {{", json!(source.id)));
         pointer.push_str("/withDirectory/withWorkdir");
         depth += 2;
         for (name, value) in &job.env {
@@ -266,9 +277,26 @@ impl Session {
             depth += 1;
         }
         for (name, path) in &job.caches {
-            let identity = json!([job.source, worker.platform, name]);
+            let (prefix, identity) = if source_scoped_caches.contains(name) {
+                // Dagger can reuse old mtimes for a restored tree. Keep build
+                // state for other source contents out of this cache volume.
+                let digest = source
+                    .digest
+                    .as_deref()
+                    .filter(|digest| !digest.is_empty())
+                    .context("Dagger returned no digest for the imported source")?;
+                (
+                    "buildpool-source",
+                    json!([job.source, worker.platform, name, path, digest]),
+                )
+            } else {
+                (
+                    "buildpool-worktree",
+                    json!([job.source, worker.platform, name]),
+                )
+            };
             let digest = Sha256::digest(serde_json::to_vec(&identity)?);
-            let key = format!("buildpool-worktree-{digest:x}");
+            let key = format!("{prefix}-{digest:x}");
             let id: String = self
                 .query(
                     &format!("{{ cacheVolume(key: {}) {{ id }} }}", json!(key)),
@@ -380,6 +408,12 @@ impl Session {
         ensure!(status.success(), "Dagger session ended with {status}");
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize)]
+struct ImportedSource {
+    id: String,
+    digest: Option<String>,
 }
 
 #[derive(serde::Deserialize)]

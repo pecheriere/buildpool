@@ -69,6 +69,8 @@ Show time to a ready worker within queue wait if it overlaps. Measure each durat
 
 **[call]** Keep writable caches private to each worktree. Later, a successful trusted main run can publish a shared seed. Worktrees consume a read-only seed or a private copy and publish results only to their own scope. Keep the platform and toolchain identity in shared artifact keys.
 
+**[call]** For caches listed in `source_scoped_caches`, include the content digest of the directory imported by Dagger and the mount path in the per-worktree volume key. Dagger can serve restored source bytes with the timestamps of an earlier snapshot. A persistent timestamp-based build cache can then reuse artifacts for different input bytes. Get the digest and directory ID from the same import so the job and the volume use the same source tree. Repeated content can reuse its volume, and each distinct tree can consume additional cache space. Caches whose entries are already keyed by their inputs can continue to persist across edits.
+
 ## Validation
 
 Keep deployment-specific details in the untracked `AGENTS.local.md`. Run Rust builds and tests on the dedicated EC2 test worker that file names.
