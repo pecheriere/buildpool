@@ -213,3 +213,25 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes --latest
+
+  notify-homebrew:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: homebrew-dispatch
+    permissions: {}
+    steps:
+      - name: Create a token for the Homebrew tap
+        id: tap-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.HOMEBREW_DISPATCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_DISPATCH_APP_PRIVATE_KEY }}
+          owner: pecheriere
+          repositories: homebrew-tap
+          permission-actions: write
+      - name: Dispatch the Homebrew tap update
+        env:
+          GH_TOKEN: ${{ steps.tap-token.outputs.token }}
+        run: gh workflow run bump.yml --repo pecheriere/homebrew-tap --ref main
