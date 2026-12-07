@@ -142,6 +142,12 @@ the formula update. Check the release workflow and the tap's
 before reporting the release as available via Brew. The tap can also run its
 bump immediately through the Actions UI or GitHub CLI.
 
+On a Mac enrolled with [Warden](https://github.com/pecheriere/warden),
+run `scripts/cut-release X.Y.Z --homebrew` to wait for GitHub publication
+and start the tap update in the same command. Warden requests approval if
+the Mac needs a tap grant with `actions:write`. To retry the tap handoff
+for an already-published release, run `scripts/notify-homebrew vX.Y.Z`.
+
 After the tap update merges, install with `brew install pecheriere/tap/buildpool`
 or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
 
@@ -161,29 +167,20 @@ for owner `pecheriere`, repository `buildpool`, workflow `release.yml`, and
 environment `crates-io`. Then revoke the bootstrap token and remove its secret.
 Subsequent signed releases use a temporary token from Trusted Publishing.
 
-## Egress proxy releases
+### Worker egress proxy
 
-The maintainer enables immutable releases and protects `egress-v*` tags from
-updates and deletion in the repository settings. Then the maintainer signs an
-`egress-vX.Y.Z` tag on `main` using the workspace version in `Cargo.toml`. The
-workflow verifies the tag against `.github/release-signers` and publishes the
-Linux x86-64 proxy and its SHA-256 checksum with provenance.
+The signed `vX.Y.Z` release publishes the Linux x86-64 worker proxy and its
+SHA-256 checksum alongside the CLI archives, with build provenance. Enable
+immutable GitHub releases and protect version tags so only the maintainer
+can create them and published tags stay fixed.
 
-Run these commands from a clean checkout of the intended `main` commit, with
-`tag` set to the matching `egress-vX.Y.Z`.
-
-```sh
-git -c gpg.format=ssh tag -s "$tag" -m "Buildpool egress $tag"
-git push origin "refs/tags/$tag:refs/tags/$tag"
-```
-
-After the release publishes, verify the downloaded binary and the checksum
-before pinning its digest in the worker bootstrap.
+Before pinning a proxy digest in the worker bootstrap, verify the binary and
+checksum from the release's `vX.Y.Z` tag.
 
 ```sh
 gh release download "$tag" --repo pecheriere/buildpool --pattern 'buildpool-egress-linux-amd64*'
 shasum -a 256 -c buildpool-egress-linux-amd64.sha256
 gh attestation verify buildpool-egress-linux-amd64 --repo pecheriere/buildpool \
-  --signer-workflow pecheriere/buildpool/.github/workflows/release-egress.yml \
+  --signer-workflow pecheriere/buildpool/.github/workflows/release.yml \
   --source-ref "refs/tags/$tag" --deny-self-hosted-runners
 ```

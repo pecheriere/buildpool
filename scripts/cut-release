@@ -2,9 +2,16 @@
 # Sign and push one stable release from an exact, merged checkout.
 set -euo pipefail
 
-if [ "$#" != 1 ] || ! [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-  echo "usage: scripts/cut-release X.Y.Z" >&2
+if ! [[ ( "$#" = 1 || ( "$#" = 2 && "${2:-}" = --homebrew ) ) &&
+  "${1:-}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "usage: scripts/cut-release X.Y.Z [--homebrew]" >&2
   exit 2
+fi
+
+if [ "${2:-}" = --homebrew ] &&
+  { ! command -v gh >/dev/null || ! command -v warden >/dev/null; }; then
+  echo "--homebrew requires gh and warden" >&2
+  exit 1
 fi
 
 cd "$(git rev-parse --show-toplevel)"
@@ -35,8 +42,11 @@ fi
 if ! git show-ref --verify --quiet "refs/tags/$tag"; then
   git -c gpg.format=ssh tag -s "$tag" "$commit" -m "Buildpool $version"
 fi
-[ "$(git rev-parse "refs/tags/$tag^{commit}")" = "$commit" ]
-git -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$PWD/.github/release-signers" verify-tag "$tag"
-git push origin "refs/tags/$tag:refs/tags/$tag"
+tag_object=$(scripts/verify-release-tag "$tag" "$commit" "$PWD/.github/release-signers")
+git push origin "$tag_object:refs/tags/$tag"
 printf 'Track the build at %s\n' "https://github.com/pecheriere/buildpool/actions/workflows/release.yml"
 printf 'The tap automatically picks up the published release at %s\n' "https://github.com/pecheriere/buildpool/releases/tag/$tag"
+
+if [ "${2:-}" = --homebrew ]; then
+  scripts/notify-homebrew "$tag" "$commit"
+fi
