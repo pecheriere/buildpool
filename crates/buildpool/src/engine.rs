@@ -5,7 +5,7 @@ use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
 use crate::{
     Attempt, AwsConfig, Config, ContainerSource, Job, JobResult, Market, Network, Outcome,
-    RunOptions, Stats, Timing, Worker, controller, history,
+    Provider, RunOptions, Stats, Timing, Worker, controller, history,
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt, stream};
@@ -16,7 +16,7 @@ use std::{
 };
 use tokio::{
     sync::OnceCell,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -269,7 +269,6 @@ impl Pool {
             };
             let _ = timeout(Duration::from_secs(5), session.shutdown()).await;
             drop(_tunnel);
-            drop(slot);
             // A command result remains authoritative even if the worker
             // disappears just after returning it. Only a missing result can retry.
             if cancel.is_cancelled() || execution.is_none() {
@@ -302,26 +301,62 @@ impl Pool {
                     return Err(error).context("job exceeded its execution deadline");
                 }
                 Ok(Err(error)) => {
-                    let mut retry = false;
-                    if let Some(target) = &target
+                    let lost = if let Some(target) = &target
                         && target.market == Market::Spot
-                        && let Some(config) = &self.config.aws
-                        && matches!(
-                            self.aws(config).await.state(&target.id).await,
-                            Ok(InstanceState::Gone | InstanceState::Stopped)
-                        )
+                        && !error.is::<dagger::OutputExportFailed>()
                     {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                report.outcome = Outcome::Cancelled;
+                                self.record(ticket, report, started, prior_queue_ms);
+                                bail!("job cancelled");
+                            }
+                            lost = self.confirm_worker_loss(target, &slot.worker.name) => lost,
+                        }
+                    } else {
+                        false
+                    };
+                    if lost {
                         report.outcome = Outcome::Interrupted;
-                        retry = number < limit;
                     }
                     self.record(ticket, report, started, prior_queue_ms);
-                    if !retry {
-                        return Err(error);
+                    if lost {
+                        // A stale inventory can still list a reclaimed instance.
+                        self.slots.mark_draining(&slot.worker.name)?;
+                        if number < limit {
+                            continue;
+                        }
                     }
+                    return Err(error);
                 }
             }
         }
         unreachable!("every attempt either returns or has another attempt available")
+    }
+
+    async fn confirm_worker_loss(&self, target: &Target, worker: &str) -> bool {
+        let Some(config) = &self.config.aws else {
+            return false;
+        };
+        let aws = self.aws(config).await;
+        // Dagger can disconnect before the new EC2 state is visible.
+        timeout(Duration::from_secs(15), async {
+            loop {
+                match aws.state(&target.id).await {
+                    Ok(InstanceState::Gone | InstanceState::Stopped) => return true,
+                    Ok(state)
+                        if state == InstanceState::Stopping
+                            || self.slots.worker_flags(worker).is_ok_and(|flags| flags.0) =>
+                    {
+                        sleep(Duration::from_secs(1)).await;
+                    }
+                    _ => return false,
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn record(&self, ticket: &Ticket, mut attempt: Attempt, start: Instant, queued_ms: u64) {
@@ -340,15 +375,20 @@ impl Pool {
         wait: Duration,
     ) -> Result<Connected> {
         let request = &ticket.request;
-        let mut candidates: Vec<Candidate> = self
+        let spot_first = self
+            .config
+            .aws
+            .as_ref()
+            .is_some_and(|config| fleet::spot_first(config, request));
+        let candidates: Vec<Candidate> = self
             .workers()
             .iter()
-            .filter(|worker| matches_request(worker, None, request))
             .cloned()
             .map(|worker| Candidate {
                 worker,
                 target: None,
             })
+            .filter(|candidate| matches_request(candidate, request, spot_first))
             .collect();
         let managed = self
             .config
@@ -360,7 +400,8 @@ impl Pool {
             "no configured worker matches {} and the selected provider and market",
             request.platform
         );
-        let static_count = candidates.len();
+        let passes: &[bool] = if spot_first { &[true, false] } else { &[false] };
+        let mut cloud = Vec::new();
         let deadline = Instant::now()
             .checked_add(if wait.is_zero() {
                 Duration::from_secs(12)
@@ -370,17 +411,35 @@ impl Pool {
             .context("slot wait is too long")?;
         let mut errors = HashMap::new();
         let mut cloud_problem = None;
-        let mut refreshed = false;
+        let mut refresh = spot_first;
         loop {
-            let now = Instant::now();
-            let probes =
-                stream::iter(
+            if managed && refresh {
+                match timeout(
+                    deadline.saturating_duration_since(Instant::now()),
+                    self.cloud_candidates(),
+                )
+                .await
+                {
+                    Ok(Ok(ready)) => {
+                        cloud = ready;
+                        cloud_problem = None;
+                    }
+                    Ok(Err(error)) => cloud_problem = Some(format!("{error:#}")),
+                    Err(_) => cloud_problem = Some("AWS inventory refresh timed out".into()),
+                }
+            }
+            for &spot_pass in passes {
+                let now = Instant::now();
+                let probes = stream::iter(
                     candidates
                         .iter()
+                        .chain(&cloud)
                         .filter(|candidate| {
-                            errors
-                                .get(&candidate.worker.name)
-                                .is_none_or(|(until, _)| now >= *until)
+                            matches_request(candidate, request, spot_first)
+                                && (!spot_first || spot_pass == is_spot(candidate))
+                                && errors
+                                    .get(&candidate.worker.name)
+                                    .is_none_or(|(until, _)| now >= *until)
                         })
                         .cloned()
                         .collect::<Vec<_>>(),
@@ -403,53 +462,38 @@ impl Pool {
                     Ok::<_, anyhow::Error>(Some((name, connected)))
                 })
                 .buffer_unordered(8);
-            tokio::pin!(probes);
-            while let Some(result) = probes.next().await {
-                let Some((name, connected)) = result? else {
-                    continue;
-                };
-                match connected {
-                    Ok(ready) => return Ok(ready),
-                    Err(error) => {
-                        errors.insert(
-                            name,
-                            (
-                                Instant::now() + Duration::from_secs(5),
-                                format!("{error:#}"),
-                            ),
-                        );
+                tokio::pin!(probes);
+                while let Some(result) = probes.next().await {
+                    let Some((name, connected)) = result? else {
+                        continue;
+                    };
+                    match connected {
+                        Ok(ready) => {
+                            // A notice can arrive while the engine connection is opening.
+                            if !self.slots.worker_flags(&ready.slot.worker.name)?.0 {
+                                return Ok(ready);
+                            }
+                        }
+                        Err(error) => {
+                            errors.insert(
+                                name,
+                                (
+                                    Instant::now() + Duration::from_secs(5),
+                                    format!("{error:#}"),
+                                ),
+                            );
+                        }
                     }
                 }
             }
             let now = Instant::now();
-            if now >= deadline || (wait.is_zero() && (refreshed || !managed)) {
+            if now >= deadline || (wait.is_zero() && (refresh || !managed)) {
                 break;
             }
-            if managed {
-                refreshed = true;
-                match timeout(
-                    deadline.saturating_duration_since(now),
-                    self.cloud_candidates(),
-                )
-                .await
-                {
-                    Ok(Ok(ready)) => {
-                        candidates.truncate(static_count);
-                        candidates.extend(ready.into_iter().filter(|candidate| {
-                            matches_request(&candidate.worker, candidate.target.as_ref(), request)
-                        }));
-                        cloud_problem = None;
-                    }
-                    Ok(Err(error)) => cloud_problem = Some(format!("{error:#}")),
-                    Err(_) => cloud_problem = Some("AWS inventory refresh timed out".into()),
-                }
+            if !wait.is_zero() && (refresh || !managed) {
+                sleep_until((now + Duration::from_secs(1)).min(deadline)).await;
             }
-            if wait.is_zero() {
-                continue;
-            }
-            if static_count == candidates.len() || refreshed {
-                sleep_until((Instant::now() + Duration::from_secs(1)).min(deadline)).await;
-            }
+            refresh = true;
         }
         let mut detail: Vec<String> = errors
             .into_iter()
@@ -458,6 +502,12 @@ impl Pool {
         detail.sort();
         detail.extend(cloud_problem);
         if detail.is_empty() {
+            if spot_first && request.provider == Some(Provider::Aws) {
+                bail!(
+                    "no ready Spot or eligible On-Demand fallback slot for {}",
+                    request.platform
+                );
+            }
             bail!("no ready free slot for {}", request.platform);
         }
         bail!(
@@ -506,12 +556,31 @@ impl Pool {
     }
 }
 
-fn matches_request(worker: &Worker, target: Option<&Target>, request: &Request) -> bool {
-    worker.platform == request.platform
-        && request
+fn is_spot(candidate: &Candidate) -> bool {
+    candidate
+        .target
+        .as_ref()
+        .is_some_and(|target| target.market == Market::Spot)
+}
+
+fn matches_request(candidate: &Candidate, request: &Request, spot_first: bool) -> bool {
+    let worker = &candidate.worker;
+    if worker.platform != request.platform
+        || request
             .provider
-            .is_none_or(|provider| provider == worker.provider)
-        && target.is_none_or(|target| target.market == Market::OnDemand || request.spot)
+            .is_some_and(|provider| provider != worker.provider)
+    {
+        return false;
+    }
+    match candidate.target.as_ref() {
+        Some(target) if target.market == Market::Spot => request.spot,
+        target if worker.provider == Provider::Aws => fleet::allows_on_demand(
+            request,
+            spot_first,
+            target.and_then(|target| target.fallback_after_seconds),
+        ),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
