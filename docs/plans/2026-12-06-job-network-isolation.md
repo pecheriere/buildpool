@@ -257,14 +257,12 @@ Deploy J and N0 before the coordinated rollout of the required network policy an
 
 ## Rollout
 
-1. Deploy J to the controller. Keep the controller at a version before N1 until callers are ready to supply network policies.
-2. Apply N0 to the EC2 test worker and complete its acceptance checks. Apply N0 to all workers and launch templates using the reapply order in Decisions. Keep them on N0 until the coordinated switch so existing jobs retain internet access.
-3. Prepare clients that send a network policy for both run and build steps, with host lists where needed.
-4. Roll out one version containing N1 through E6. Pause submissions and let active jobs finish before replacing the controller and workers.
-   1. Update the controller first. Older clients receive a 400 with the reason, and the controller refuses workers running the N0 bootstrap.
-   2. Reapply the worker bootstrap to each configured worker after it is idle and out of the config. For a fleet, update the launch template and replace the idle instances through the autoscaling group.
-   3. Verify the allowlist and deny-all behavior on an updated worker, then resume submissions with the updated clients.
-5. Stop the test worker after each EC2 check, with its EBS cache intact.
+1. Keep the current production controller and N0 workers serving until the client, controller, and worker changes are ready together.
+2. Start a canary controller with its own configuration, SQLite database, and signing key. Register a worker scoped to that canary with the N2 bootstrap and matching public key. A worker belongs to one controller at a time. Use the dedicated EC2 test worker for acceptance.
+3. Verify deny-all and HTTPS allowlists from jobs, including cross-job isolation. Use the updated Foreman client and trusted HTTPS context to build a cold image, fetch dependencies into an empty Cargo cache, and run its Linux suite. Repeat the image build with a new proxy credential and verify cache reuse.
+4. Stage the paired Foreman and Buildpool releases and a worker with the tested bootstrap before changing the live route. Preserve the running controller's database, config, and worker assignments for rollback. The controller sends a 400 to a client that omits the required network fields. A 0.3.x client already sends those fields, and cold builds under the new policy need the HTTPS image context and the correct build and run allowlists.
+5. Pause new Foreman submissions at a run boundary and let queued and active jobs finish. Switch the controller, worker assignments, and Foreman configuration together. Confirm the approved releases are running, job history is available, and a Foreman check runs on the updated worker before resuming submissions. Drain and upgrade or retire the old workers after this check passes.
+6. If the live acceptance fails, restore the previous Foreman route, controller executable and configuration, and N0 worker pool before resuming submissions. Stop the test worker when acceptance finishes and retain its EBS cache.
 
 ## EC2 access (owner's call Q2)
 
