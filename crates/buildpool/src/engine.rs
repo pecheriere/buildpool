@@ -21,6 +21,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+const STATIC_CONNECTION_TIMEOUT: Duration = Duration::from_secs(12);
+const MANAGED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(25);
+// The isolation probes have a bounded, spaced retry for rate-limited rejects.
+const NETWORK_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct Pool {
     config: Config,
     egress: Option<Egress>,
@@ -391,7 +396,7 @@ impl Pool {
         let static_count = candidates.len();
         let deadline = Instant::now()
             .checked_add(if wait.is_zero() {
-                Duration::from_secs(12)
+                STATIC_CONNECTION_TIMEOUT + NETWORK_ADMISSION_TIMEOUT
             } else {
                 wait
             })
@@ -417,9 +422,7 @@ impl Pool {
                     let Some(slot) = self.slots.try_acquire(&candidate.worker)? else {
                         return Ok(None);
                     };
-                    let budget = deadline.saturating_duration_since(Instant::now()).min(
-                        Duration::from_secs(if candidate.target.is_some() { 25 } else { 12 }),
-                    );
+                    let budget = deadline.saturating_duration_since(Instant::now());
                     let name = candidate.worker.name.clone();
                     let connected = timeout(
                         budget,
@@ -433,7 +436,7 @@ impl Pool {
                         ),
                     )
                     .await
-                    .context("engine connection timed out")
+                    .context("worker readiness timed out")
                     .and_then(|result| result);
                     Ok::<_, anyhow::Error>(Some((name, connected)))
                 })
@@ -512,44 +515,59 @@ impl Pool {
         job_timeout: Duration,
     ) -> Result<Connected> {
         let start = Instant::now();
-        let mut tunnel = None;
-        if let Some(target) = &target {
-            let aws = self
-                .config
-                .aws
-                .as_ref()
-                .context("AWS worker without AWS configuration")?;
-            if let Some(suffix) = &aws.tailscale_dns_suffix {
-                slot.worker.engine = Some(format!(
-                    "tcp://buildpool-{}.{suffix}:{}",
-                    target.id, target.port
-                ));
-            } else {
-                let port = target.port.try_into()?;
-                let session = Tunnel::open(aws, &target.id, port).await?;
-                slot.worker.engine = Some(session.endpoint.clone());
-                tunnel = Some(session);
+        let connection_timeout = if target.is_some() {
+            MANAGED_CONNECTION_TIMEOUT
+        } else {
+            STATIC_CONNECTION_TIMEOUT
+        };
+        let (session, tunnel, verify_proxy) = timeout(connection_timeout, async {
+            let mut tunnel = None;
+            if let Some(target) = &target {
+                let aws = self
+                    .config
+                    .aws
+                    .as_ref()
+                    .context("AWS worker without AWS configuration")?;
+                if let Some(suffix) = &aws.tailscale_dns_suffix {
+                    slot.worker.engine = Some(format!(
+                        "tcp://buildpool-{}.{suffix}:{}",
+                        target.id, target.port
+                    ));
+                } else {
+                    let port = target.port.try_into()?;
+                    let session = Tunnel::open(aws, &target.id, port).await?;
+                    slot.worker.engine = Some(session.endpoint.clone());
+                    tunnel = Some(session);
+                }
             }
-        }
-        let authorization = self.egress.as_ref().map_or_else(
-            || Ok(JobEgress::default()),
-            |egress| egress.issue(&job.network, job_id, attempt, job_timeout),
-        )?;
-        let verify_proxy = authorization.needs_proxy();
-        let session = Session::open(
-            &self.dagger,
-            &slot.worker,
-            &job.source,
-            job_id,
-            attempt,
-            authorization,
-        )
-        .await?;
-        session.probe_isolation(&slot.worker).await?;
-        if verify_proxy {
-            let egress = self.egress.as_ref().context("egress signer missing")?;
-            session.probe_proxy(&slot.worker, egress).await?;
-        }
+            let authorization = self.egress.as_ref().map_or_else(
+                || Ok(JobEgress::default()),
+                |egress| egress.issue(&job.network, job_id, attempt, job_timeout),
+            )?;
+            let verify_proxy = authorization.needs_proxy();
+            let session = Session::open(
+                &self.dagger,
+                &slot.worker,
+                &job.source,
+                job_id,
+                attempt,
+                authorization,
+            )
+            .await?;
+            Ok::<_, anyhow::Error>((session, tunnel, verify_proxy))
+        })
+        .await
+        .context("engine connection timed out")??;
+        timeout(NETWORK_ADMISSION_TIMEOUT, async {
+            session.probe_isolation(&slot.worker).await?;
+            if verify_proxy {
+                let egress = self.egress.as_ref().context("egress signer missing")?;
+                session.probe_proxy(&slot.worker, egress).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("worker network admission timed out")??;
         Ok(Connected {
             session,
             _tunnel: tunnel,
