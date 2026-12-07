@@ -1,5 +1,6 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
 use crate::dagger::{self, Session};
+use crate::egress::{Egress, JobEgress};
 use crate::fleet::{self, Candidate, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
@@ -20,8 +21,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+const STATIC_CONNECTION_TIMEOUT: Duration = Duration::from_secs(12);
+const MANAGED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(25);
+// The isolation probes have a bounded, spaced retry for rate-limited rejects.
+const NETWORK_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct Pool {
     config: Config,
+    egress: Option<Egress>,
     slots: Slots,
     dagger: PathBuf,
     aws: OnceCell<Aws>,
@@ -40,19 +47,41 @@ impl Pool {
         config.validate()?;
         Ok(Self {
             config,
+            egress: None,
             slots: Slots::open(state)?,
             dagger,
             aws: OnceCell::new(),
         })
     }
 
-    pub(crate) fn managed(config: Config, database: controller::Database, dagger: PathBuf) -> Self {
-        Self {
+    /// Load worker settings and the optional egress signer from a config file.
+    pub fn from_config_file(path: &Path, state: &Path, dagger: PathBuf) -> Result<Self> {
+        let contents =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let (config, egress) =
+            runtime_config(&contents).with_context(|| format!("validating {}", path.display()))?;
+        let mut pool = Self::new(config, state, dagger)?;
+        pool.egress = egress;
+        Ok(pool)
+    }
+
+    pub(crate) fn managed(
+        contents: &str,
+        database: controller::Database,
+        dagger: PathBuf,
+        workspace_root: &Path,
+    ) -> Result<Self> {
+        let (config, egress) = runtime_config(contents)?;
+        if let Some(signer) = &egress {
+            signer.ensure_key_outside(workspace_root)?;
+        }
+        Ok(Self {
             config,
+            egress,
             slots: Slots::Sqlite(database),
             dagger,
             aws: OnceCell::new(),
-        }
+        })
     }
 
     pub fn workers(&self) -> &[Worker] {
@@ -125,8 +154,15 @@ impl Pool {
             "a job with an image has no build step, so its build network must be none"
         );
         ensure!(
-            job.network.run == Network::None {} && job.network.build == Network::None {},
-            "this Buildpool cannot give jobs network yet: it has no egress signing key"
+            self.egress.is_some()
+                || (job.network.run == Network::None {} && job.network.build == Network::None {}),
+            "Buildpool requires an egress signing key for jobs that allow hosts"
+        );
+        ensure!(
+            !job.env
+                .keys()
+                .any(|name| name.to_ascii_lowercase().ends_with("_proxy")),
+            "proxy environment variables are managed by Buildpool"
         );
         ensure!(
             !job.env.contains_key("BUILDPOOL_CACHE_BUST"),
@@ -137,6 +173,12 @@ impl Pool {
             .canonicalize()
             .context("resolving source directory")?;
         ensure!(job.source.is_dir(), "source must be a directory");
+        if let Some(signer) = &self.egress {
+            signer.ensure_key_outside(&job.source)?;
+            if let ContainerSource::DockerContext(path) = &job.container {
+                signer.ensure_key_outside(path)?;
+            }
+        }
         dagger::validate_paths(job)
     }
 
@@ -217,7 +259,7 @@ impl Pool {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
-                    outcome = self.acquire(&job.source, ticket, number, wait) => outcome,
+                    outcome = self.acquire(&job, ticket, number, wait, options.timeout) => outcome,
                 }
             };
             report.timing.queue_ms = prior_queue_ms.saturating_add(milliseconds(started.elapsed()));
@@ -369,10 +411,11 @@ impl Pool {
 
     async fn acquire(
         &self,
-        source: &Path,
+        job: &Job,
         ticket: &Ticket,
         attempt: u16,
         wait: Duration,
+        job_timeout: Duration,
     ) -> Result<Connected> {
         let request = &ticket.request;
         let spot_first = self
@@ -404,7 +447,7 @@ impl Pool {
         let mut cloud = Vec::new();
         let deadline = Instant::now()
             .checked_add(if wait.is_zero() {
-                Duration::from_secs(12)
+                STATIC_CONNECTION_TIMEOUT + NETWORK_ADMISSION_TIMEOUT
             } else {
                 wait
             })
@@ -448,16 +491,21 @@ impl Pool {
                     let Some(slot) = self.slots.try_acquire(&candidate.worker)? else {
                         return Ok(None);
                     };
-                    let budget = deadline.saturating_duration_since(Instant::now()).min(
-                        Duration::from_secs(if candidate.target.is_some() { 25 } else { 12 }),
-                    );
+                    let budget = deadline.saturating_duration_since(Instant::now());
                     let name = candidate.worker.name.clone();
                     let connected = timeout(
                         budget,
-                        self.connect(slot, candidate.target, source, &ticket.id, attempt),
+                        self.connect(
+                            slot,
+                            candidate.target,
+                            job,
+                            &ticket.id,
+                            attempt,
+                            job_timeout,
+                        ),
                     )
                     .await
-                    .context("engine connection timed out")
+                    .context("worker readiness timed out")
                     .and_then(|result| result);
                     Ok::<_, anyhow::Error>(Some((name, connected)))
                 })
@@ -521,31 +569,65 @@ impl Pool {
         &self,
         mut slot: Slot,
         target: Option<Target>,
-        source: &Path,
+        job: &Job,
         job_id: &str,
         attempt: u16,
+        job_timeout: Duration,
     ) -> Result<Connected> {
         let start = Instant::now();
-        let mut tunnel = None;
-        if let Some(target) = &target {
-            let aws = self
-                .config
-                .aws
-                .as_ref()
-                .context("AWS worker without AWS configuration")?;
-            if let Some(suffix) = &aws.tailscale_dns_suffix {
-                slot.worker.engine = Some(format!(
-                    "tcp://buildpool-{}.{suffix}:{}",
-                    target.id, target.port
-                ));
-            } else {
-                let port = target.port.try_into()?;
-                let session = Tunnel::open(aws, &target.id, port).await?;
-                slot.worker.engine = Some(session.endpoint.clone());
-                tunnel = Some(session);
+        let connection_timeout = if target.is_some() {
+            MANAGED_CONNECTION_TIMEOUT
+        } else {
+            STATIC_CONNECTION_TIMEOUT
+        };
+        let (session, tunnel, verify_proxy) = timeout(connection_timeout, async {
+            let mut tunnel = None;
+            if let Some(target) = &target {
+                let aws = self
+                    .config
+                    .aws
+                    .as_ref()
+                    .context("AWS worker without AWS configuration")?;
+                if let Some(suffix) = &aws.tailscale_dns_suffix {
+                    slot.worker.engine = Some(format!(
+                        "tcp://buildpool-{}.{suffix}:{}",
+                        target.id, target.port
+                    ));
+                } else {
+                    let port = target.port.try_into()?;
+                    let session = Tunnel::open(aws, &target.id, port).await?;
+                    slot.worker.engine = Some(session.endpoint.clone());
+                    tunnel = Some(session);
+                }
             }
-        }
-        let session = Session::open(&self.dagger, &slot.worker, source, job_id, attempt).await?;
+            let authorization = self.egress.as_ref().map_or_else(
+                || Ok(JobEgress::default()),
+                |egress| egress.issue(&job.network, job_id, attempt, job_timeout),
+            )?;
+            let verify_proxy = authorization.needs_proxy();
+            let session = Session::open(
+                &self.dagger,
+                &slot.worker,
+                &job.source,
+                job_id,
+                attempt,
+                authorization,
+            )
+            .await?;
+            Ok::<_, anyhow::Error>((session, tunnel, verify_proxy))
+        })
+        .await
+        .context("engine connection timed out")??;
+        timeout(NETWORK_ADMISSION_TIMEOUT, async {
+            session.probe_isolation(&slot.worker).await?;
+            if verify_proxy {
+                let egress = self.egress.as_ref().context("egress signer missing")?;
+                session.probe_proxy(&slot.worker, egress).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("worker network admission timed out")??;
         Ok(Connected {
             session,
             _tunnel: tunnel,
@@ -554,6 +636,11 @@ impl Pool {
             connection_ms: milliseconds(start.elapsed()),
         })
     }
+}
+
+fn runtime_config(contents: &str) -> Result<(Config, Option<Egress>)> {
+    let (config, egress) = Config::parse_file(contents)?;
+    Ok((config, egress.map(Egress::load).transpose()?))
 }
 
 fn is_spot(candidate: &Candidate) -> bool {
@@ -595,11 +682,9 @@ provider = "mac"
 platform = "linux/amd64"
 slots = 1"#;
 
-    fn refusal(run: Network, build: Network) -> String {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
-        let mut job = Job {
-            source: dir.path().into(),
+    fn job(source: &Path, run: Network, build: Network) -> Job {
+        Job {
+            source: source.into(),
             container: ContainerSource::Image("alpine".into()),
             argv: vec!["true".into()],
             env: Default::default(),
@@ -608,7 +693,13 @@ slots = 1"#;
             output: None,
             fresh: false,
             network: Networks { run, build },
-        };
+        }
+    }
+
+    fn refusal(run: Network, build: Network) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
+        let mut job = job(dir.path(), run, build);
         pool.prepare(&mut job, &RunOptions::default())
             .unwrap_err()
             .to_string()
@@ -624,7 +715,7 @@ slots = 1"#;
     fn an_allow_job_is_refused_without_egress() {
         assert_eq!(
             refusal(allow(), Network::None {}),
-            "this Buildpool cannot give jobs network yet: it has no egress signing key"
+            "Buildpool requires an egress signing key for jobs that allow hosts"
         );
     }
 
@@ -632,5 +723,62 @@ slots = 1"#;
     fn a_build_allow_with_an_image_source_is_refused() {
         let message = refusal(Network::None {}, allow());
         assert!(message.contains("has no build step"), "{message}");
+    }
+
+    #[test]
+    fn uses_a_signer_only_from_the_runtime_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = crate::egress::tests::fixture(dir.path());
+        let config_file = dir.path().join("buildpool.toml");
+        let config = format!(
+            "{CONFIG}\n[egress]\nsigning_key = {}\n",
+            serde_json::json!(key.signing_key)
+        );
+        std::fs::write(&config_file, &config).unwrap();
+        assert_eq!(Config::parse(&config).unwrap().workers.len(), 1);
+        let pool = Pool::from_config_file(&config_file, dir.path(), "dagger".into()).unwrap();
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        let mut submitted = job(&worktree, allow(), Network::None {});
+        pool.prepare(&mut submitted, &RunOptions::default())
+            .unwrap();
+        for key in ["HTTPS_PROXY", "https_proxy", "No_Proxy"] {
+            submitted.env.insert(key.into(), "invalid".into());
+            let error = pool
+                .prepare(&mut submitted, &RunOptions::default())
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "proxy environment variables are managed by Buildpool"
+            );
+            submitted.env.clear();
+        }
+        submitted.source = dir.path().to_owned();
+        let error = pool
+            .prepare(&mut submitted, &RunOptions::default())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("egress signing key must be outside")
+        );
+        submitted.source = worktree;
+        std::fs::write(dir.path().join("Dockerfile"), "FROM alpine").unwrap();
+        submitted.container = ContainerSource::DockerContext(dir.path().to_owned());
+        let error = pool
+            .prepare(&mut submitted, &RunOptions::default())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("egress signing key must be outside")
+        );
+        let db =
+            controller::Database::open(&dir.path().join("controller.sqlite"), &config).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let managed = Pool::managed(&config, db, "dagger".into(), &root);
+        assert!(
+            matches!(managed, Err(error) if error.to_string().contains("egress signing key must be outside"))
+        );
     }
 }

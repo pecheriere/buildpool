@@ -19,7 +19,7 @@ Run with `--provider mac` or `--provider aws` to constrain placement. Without a 
 
 ## Controller and job history
 
-`buildpool serve` owns the queue, leases, AWS reconciliation, and job history. It binds to loopback and requires the same `BUILDPOOL_API_TOKEN` on the server and its clients. Start one controller per worker pool and use a local disk for its SQLite database. The default path is `.buildpool-state/controller.sqlite` beside the configuration file. Set `--max-in-flight` to limit how many jobs the controller can schedule or run at once. In this mode the controller performs the work of `manage`.
+`buildpool serve` owns the queue, leases, AWS reconciliation, and job history. It binds to loopback and requires the same `BUILDPOOL_API_TOKEN` on the server and its clients. Start one controller per worker pool and use a local disk for its SQLite database. The default path is `.buildpool-state/controller.sqlite` beside the configuration file. Set `--max-in-flight` as the startup default for how many jobs the controller can schedule or run at once. Use `buildpool config max-in-flight 8` to change it live. Existing jobs finish if you lower the limit. The API setting persists across restarts. In this mode the controller performs the work of `manage`.
 
 ```sh
 export BUILDPOOL_API_TOKEN="$(openssl rand -hex 32)"
@@ -36,6 +36,7 @@ buildpool jobs watch "$job_id"
 buildpool jobs attempts "$job_id"
 buildpool stats --since-seconds 604800
 buildpool config show
+buildpool config max-in-flight 8
 buildpool config apply buildpool.toml --expect-version 1
 ```
 
@@ -52,6 +53,26 @@ FROM job_metrics AS j
 LEFT JOIN attempts AS a USING (job_id)
 ORDER BY j.job_id DESC, a.number;
 ```
+
+## Job network permissions
+
+Workers must pass the isolation probe before a job starts. Upgrade the worker
+bootstrap and controller together. A local engine becomes eligible once it
+enforces the same rules as the EC2 workers.
+
+Jobs start with outbound network access blocked. Use repeated
+`--allow-host HOST` flags for HTTPS hosts the command can reach, or
+`--build-allow-host HOST` for a Dockerfile build. HTTP submissions include a
+`network` object with separate `run` and `build` policies.
+
+The controller's `[egress]` table names an absolute mode-0600 Ed25519 PEM key
+in `signing_key`. Keep it outside the controller's workspace root and any
+direct job's source or Docker context. Supply the corresponding public key to
+the worker bootstrap.
+If a Dockerfile needs HTTPS, declare `ARG BUILDPOOL_EGRESS_POLICY` before the
+download steps and consume it in those steps so the host policy is part of
+the cache key. Mount the `buildpool-egress-proxy` secret into `https_proxy`
+only for those steps.
 
 ## AWS lifecycle
 
@@ -208,3 +229,9 @@ gh attestation verify buildpool-egress-linux-amd64 --repo pecheriere/buildpool \
   --signer-workflow pecheriere/buildpool/.github/workflows/release.yml \
   --source-ref "refs/tags/$tag" --deny-self-hosted-runners
 ```
+
+Set `BUILDPOOL_EGRESS_PUBLIC_KEY` to the controller's Ed25519 public key
+PEM when applying the worker bootstrap. The bootstrap checks the pinned
+SHA-256, installs the proxy as an unprivileged systemd service, and checks
+its listener on the Dagger gateway at `10.87.0.1:3128`. Take a worker out
+of the pool before reapplying the bootstrap.

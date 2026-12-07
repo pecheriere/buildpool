@@ -1,0 +1,76 @@
+#!/bin/sh
+# Run inside the job network before allowing a submission onto the worker.
+set -eu
+export LC_ALL=C
+
+check_tcp() {
+    if output=$(timeout 3 nc -n -v -w 2 -z "$2" "$3" 2>&1); then
+        printf '%s=reached\n' "$1"
+        return
+    else
+        status=$?
+    fi
+    case "$output:$status" in
+        *': Host is unreachable:'*|*': No route to host:'*) result=rejected ;;
+        *': Connection refused:'*) result=refused ;;
+        *'timed out'*|*:137|*:143) result='timeout' ;;
+        *) result=error ;;
+    esac
+    printf '%s=%s\n' "$1" "$result"
+}
+
+check_dns() {
+    if output=$(timeout 3 nslookup example.com 10.87.0.1 2>&1); then
+        printf 'dns=answered\n'
+        return
+    else
+        status=$?
+    fi
+    case "$output:$status" in
+        *"': Host is unreachable"*|*"': No route to host"*) result=rejected ;;
+        *'NXDOMAIN'*|*'SERVFAIL'*|*'REFUSED'*) result=answered ;;
+        *'timed out'*|*:137|*:143) result='timeout' ;;
+        *) result=error ;;
+    esac
+    printf 'dns=%s\n' "$result"
+}
+
+check() {
+    case "$1" in
+        internet) check_tcp internet 1.1.1.1 443 ;;
+        engine) check_tcp engine 10.87.0.1 1234 ;;
+        ssh) check_tcp ssh 10.87.0.1 22 ;;
+        metadata) check_tcp metadata 169.254.169.254 80 ;;
+        dns) check_dns ;;
+    esac
+}
+
+results=$(
+    for probe in internet engine ssh metadata dns; do
+        check "$probe" &
+    done
+    wait
+)
+
+# Linux can rate-limit the ICMP replies to concurrent probes. Retry only
+# when there was a timeout and every other result was a positive reject.
+retry=no
+while IFS='=' read -r probe outcome; do
+    case "$outcome" in
+        timeout) retry=yes ;;
+        rejected) ;;
+        *) retry=no; break ;;
+    esac
+done <<EOF
+$results
+EOF
+
+if [ "$retry" = yes ]; then
+    for probe in internet engine ssh metadata; do
+        check "$probe"
+        sleep 1
+    done
+    check dns
+else
+    printf '%s\n' "$results"
+fi

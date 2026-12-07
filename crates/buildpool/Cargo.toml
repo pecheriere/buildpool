@@ -14,6 +14,7 @@ default = ["engine"]
 tls = ["reqwest/rustls-tls"]
 egress-token = ["dep:base64", "dep:ed25519-dalek", "dep:sha2"]
 engine = [
+    "egress-token",
     "dep:aws-config",
     "dep:aws-sdk-autoscaling",
     "dep:aws-sdk-ec2",

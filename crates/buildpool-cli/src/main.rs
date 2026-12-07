@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use buildpool::{
     Config, ContainerSource, Job, JobResult, Network, Networks, Output, Pool, Provider, RunOptions,
-    controller::{self, Client, ControllerConfig, ServeOptions, Submission},
+    controller::{self, Client, ControllerCapacity, ControllerConfig, ServeOptions, Submission},
 };
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
     collections::BTreeMap,
     io::{self, Write},
@@ -80,54 +80,63 @@ enum Action {
         attempts: bool,
     },
     /// Run a command in a container with the source tree mounted at /workspace.
-    Run {
-        #[arg(long, default_value = ".")]
-        source: PathBuf,
-        #[arg(
-            long,
-            required_unless_present = "docker_context",
-            conflicts_with = "docker_context"
-        )]
-        image: Option<String>,
-        /// Build the base environment from a Dockerfile on the worker.
-        #[arg(long)]
-        docker_context: Option<PathBuf>,
-        #[arg(long)]
-        platform: Option<String>,
-        #[arg(long, value_enum)]
-        provider: Option<ProviderArg>,
-        #[arg(long, value_name = "NAME=VALUE")]
-        env: Vec<String>,
-        #[arg(long)]
-        exclude: Vec<String>,
-        /// Mount a writable cache scoped to this worktree and platform.
-        #[arg(long, value_name = "NAME=/CONTAINER/PATH")]
-        cache: Vec<String>,
-        /// Export a regular file relative to the source directory on success.
-        #[arg(long, requires = "out")]
-        output: Option<PathBuf>,
-        /// New local path for the exported file.
-        #[arg(long, requires = "output")]
-        out: Option<PathBuf>,
-        /// Bypass the cached result for this command.
-        #[arg(long)]
-        fresh: bool,
-        /// Allow a restartable command on Spot and limit its interruption retries.
-        #[arg(long)]
-        spot_retries: Option<u8>,
-        /// Print a timing summary to stderr after the result.
-        #[arg(long)]
-        timings: bool,
-        /// Submit via the controller and return the job ID immediately.
-        #[arg(long)]
-        detach: bool,
-        #[arg(long, default_value_t = 180)]
-        wait_seconds: u64,
-        #[arg(long, default_value_t = 1800)]
-        timeout_seconds: u64,
-        #[arg(last = true, required = true, num_args = 1..)]
-        argv: Vec<String>,
-    },
+    Run(Box<RunArgs>),
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[arg(long, default_value = ".")]
+    source: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "docker_context",
+        conflicts_with = "docker_context"
+    )]
+    image: Option<String>,
+    /// Build the base environment from a Dockerfile on the worker.
+    #[arg(long)]
+    docker_context: Option<PathBuf>,
+    #[arg(long)]
+    platform: Option<String>,
+    #[arg(long, value_enum)]
+    provider: Option<ProviderArg>,
+    #[arg(long, value_name = "NAME=VALUE")]
+    env: Vec<String>,
+    /// Allow this HTTPS host when running the command. Repeat for each host.
+    #[arg(long, value_name = "HOST")]
+    allow_host: Vec<String>,
+    /// Allow this HTTPS host while building the Dockerfile.
+    #[arg(long, value_name = "HOST", requires = "docker_context")]
+    build_allow_host: Vec<String>,
+    #[arg(long)]
+    exclude: Vec<String>,
+    /// Mount a writable cache scoped to this worktree and platform.
+    #[arg(long, value_name = "NAME=/CONTAINER/PATH")]
+    cache: Vec<String>,
+    /// Export a regular file relative to the source directory on success.
+    #[arg(long, requires = "out")]
+    output: Option<PathBuf>,
+    /// New local path for the exported file.
+    #[arg(long, requires = "output")]
+    out: Option<PathBuf>,
+    /// Bypass the cached result for this command.
+    #[arg(long)]
+    fresh: bool,
+    /// Allow a restartable command on Spot and limit its interruption retries.
+    #[arg(long)]
+    spot_retries: Option<u8>,
+    /// Print a timing summary to stderr after the result.
+    #[arg(long)]
+    timings: bool,
+    /// Submit via the controller and return the job ID immediately.
+    #[arg(long)]
+    detach: bool,
+    #[arg(long, default_value_t = 180)]
+    wait_seconds: u64,
+    #[arg(long, default_value_t = 1800)]
+    timeout_seconds: u64,
+    #[arg(last = true, required = true, num_args = 1..)]
+    argv: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -157,6 +166,10 @@ enum Jobs {
 #[derive(Subcommand)]
 enum ConfigAction {
     Show,
+    /// Show or set how many jobs the controller may schedule concurrently.
+    MaxInFlight {
+        limit: Option<NonZeroUsize>,
+    },
     Apply {
         file: PathBuf,
         #[arg(long)]
@@ -214,11 +227,19 @@ fn cache_mounts(values: Vec<String>) -> Result<BTreeMap<String, PathBuf>> {
     Ok(mounts)
 }
 
+fn network(hosts: Vec<String>) -> Network {
+    if hosts.is_empty() {
+        Network::None {}
+    } else {
+        Network::Allow { hosts }
+    }
+}
+
 async fn run(cli: Cli) -> Result<u8> {
     let state = cli
         .state_dir
         .unwrap_or_else(|| cli.config.with_file_name(".buildpool-state"));
-    let local = || Pool::new(Config::load(&cli.config)?, &state, cli.dagger.clone());
+    let local = || Pool::from_config_file(&cli.config, &state, cli.dagger.clone());
     let remote = || {
         Client::new(
             cli.server
@@ -268,6 +289,17 @@ async fn run(cli: Cli) -> Result<u8> {
             let client = remote()?;
             match action {
                 ConfigAction::Show => print_json(&client.config().await?)?,
+                ConfigAction::MaxInFlight { limit } => {
+                    let capacity = match limit {
+                        Some(max_in_flight) => {
+                            client
+                                .replace_capacity(&ControllerCapacity { max_in_flight })
+                                .await?
+                        }
+                        None => client.capacity().await?,
+                    };
+                    print_json(&capacity)?;
+                }
                 ConfigAction::Apply {
                     file,
                     expect_version,
@@ -358,25 +390,28 @@ async fn run(cli: Cli) -> Result<u8> {
             println!();
             Ok(0)
         }
-        Action::Run {
-            source,
-            image,
-            docker_context,
-            platform,
-            provider,
-            env,
-            exclude,
-            cache,
-            output,
-            out,
-            fresh,
-            spot_retries,
-            timings,
-            detach,
-            wait_seconds,
-            timeout_seconds,
-            argv,
-        } => {
+        Action::Run(args) => {
+            let RunArgs {
+                source,
+                image,
+                docker_context,
+                platform,
+                provider,
+                env,
+                allow_host,
+                build_allow_host,
+                exclude,
+                cache,
+                output,
+                out,
+                fresh,
+                spot_retries,
+                timings,
+                detach,
+                wait_seconds,
+                timeout_seconds,
+                argv,
+            } = *args;
             let output = output
                 .zip(out)
                 .map(|(path, destination)| Output { path, destination });
@@ -394,8 +429,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 output,
                 fresh,
                 network: Networks {
-                    run: Network::None {},
-                    build: Network::None {},
+                    run: network(allow_host),
+                    build: network(build_allow_host),
                 },
             };
             let options = RunOptions {
@@ -505,5 +540,50 @@ async fn main() -> ExitCode {
             eprintln!("buildpool: {error:#}");
             ExitCode::from(125)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cli_keeps_the_build_and_run_host_lists_separate() {
+        let cli = Cli::try_parse_from([
+            "buildpool",
+            "run",
+            "--docker-context",
+            ".",
+            "--allow-host",
+            "index.crates.io",
+            "--allow-host",
+            "static.crates.io",
+            "--build-allow-host",
+            "archive.ubuntu.com",
+            "--",
+            "true",
+        ])
+        .unwrap();
+        let Action::Run(args) = cli.command else {
+            panic!("expected run arguments");
+        };
+        let RunArgs {
+            allow_host,
+            build_allow_host,
+            ..
+        } = *args;
+        assert_eq!(
+            network(allow_host),
+            Network::Allow {
+                hosts: vec!["index.crates.io".into(), "static.crates.io".into()]
+            }
+        );
+        assert_eq!(
+            network(build_allow_host),
+            Network::Allow {
+                hosts: vec!["archive.ubuntu.com".into()]
+            }
+        );
+        assert_eq!(network(Vec::new()), Network::None {});
     }
 }

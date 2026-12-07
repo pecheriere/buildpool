@@ -1,6 +1,7 @@
 use crate::{Job, RunOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::num::NonZeroUsize;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -45,4 +46,11 @@ pub struct JobEvent {
 pub struct ControllerConfig {
     pub version: i64,
     pub toml: String,
+}
+
+/// The controller-wide limit on jobs being scheduled or executed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerCapacity {
+    pub max_in_flight: NonZeroUsize,
 }

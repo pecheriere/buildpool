@@ -1,4 +1,7 @@
-use crate::{ContainerSource, Job, JobResult, Output, Timing, Worker, queue::milliseconds};
+use crate::egress::{Egress, JobEgress, RUN_PROXY_ENV};
+use crate::{
+    ContainerSource, Job, JobResult, Output, Timing, Worker, isolation, queue::milliseconds,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -18,6 +21,17 @@ use tokio::{
 };
 
 const PRIVATE_FILES: &[&str] = &["**/.git", "**/.env", "**/.env.*", "**/.aws", "**/.ssh"];
+const BUILD_PROXY_SECRET: &str = "buildpool-egress-proxy";
+const PROXY_ENV: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
 
 fn private_files(root: &Path, internal_paths: &[PathBuf]) -> Result<Vec<String>> {
     let mut excludes: Vec<String> = PRIVATE_FILES
@@ -48,6 +62,7 @@ fn private_files(root: &Path, internal_paths: &[PathBuf]) -> Result<Vec<String>>
 pub(crate) struct Session {
     client: SessionClient,
     process: Child,
+    authorization: JobEgress,
 }
 
 #[derive(serde::Deserialize)]
@@ -97,12 +112,17 @@ impl SessionClient {
         })
     }
 
-    async fn query<T: DeserializeOwned>(&self, query: &str, key: &str) -> Result<T> {
+    async fn query<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        key: &str,
+        variables: &Value,
+    ) -> Result<T> {
         let response = self
             .http
             .post(&self.endpoint)
             .header(AUTHORIZATION, self.authorization.clone())
-            .json(&json!({"query": query, "variables": null}))
+            .json(&json!({"query": query, "variables": variables}))
             .send()
             .await
             .context("sending Dagger query")?;
@@ -137,6 +157,7 @@ impl Session {
         source: &Path,
         job_id: &str,
         attempt: u16,
+        authorization: JobEgress,
     ) -> Result<Self> {
         let mut command = Command::new(dagger);
         command.args(["session", "--workdir"]).arg(source);
@@ -150,6 +171,7 @@ impl Session {
             "_EXPERIMENTAL_DAGGER_RUNNER_HOST",
             "DAGGER_SESSION_PORT",
             "DAGGER_SESSION_TOKEN",
+            RUN_PROXY_ENV,
         ] {
             command.env_remove(name);
         }
@@ -157,6 +179,9 @@ impl Session {
             command
                 .env("DAGGER_ENGINE", engine)
                 .env("_EXPERIMENTAL_DAGGER_RUNNER_HOST", engine);
+        }
+        if let Some(proxy) = &authorization.run {
+            command.env(RUN_PROXY_ENV, proxy.url());
         }
         let mut process = command
             .env("DAGGER_NO_NAG", "1")
@@ -184,7 +209,11 @@ impl Session {
         process.stdout = Some(stdout.into_inner());
         let client = SessionClient::new(&connection)?;
 
-        let session = Self { client, process };
+        let session = Self {
+            client,
+            process,
+            authorization,
+        };
         let actual: String = session
             .query("{ defaultPlatform }", "/defaultPlatform")
             .await?;
@@ -197,7 +226,83 @@ impl Session {
     }
 
     async fn query<T: DeserializeOwned>(&self, query: &str, key: &str) -> Result<T> {
-        self.client.query(query, key).await
+        self.query_variables(query, key, &Value::Null).await
+    }
+
+    async fn query_variables<T: DeserializeOwned>(
+        &self,
+        query: &str,
+        key: &str,
+        variables: &Value,
+    ) -> Result<T> {
+        self.client
+            .query(query, key, variables)
+            .await
+            .map_err(|error| anyhow::anyhow!(self.authorization.redact(format!("{error:#}"))))
+    }
+
+    pub(crate) async fn probe_isolation(&self, worker: &Worker) -> Result<()> {
+        let reply = self.probe(worker, &["sh", "-c", isolation::SCRIPT]).await?;
+        isolation::verify(&reply)
+    }
+
+    pub(crate) async fn probe_proxy(&self, worker: &Worker, egress: &Egress) -> Result<()> {
+        let reply = self
+            .probe(
+                worker,
+                &["wget", "-q", "-T", "2", "-O", "-", egress.attest_url()],
+            )
+            .await
+            .context("attesting worker egress proxy")?;
+        egress.verify_fingerprint(&reply)
+    }
+
+    async fn probe(&self, worker: &Worker, command: &[&str]) -> Result<String> {
+        let run = tempfile::Builder::new().prefix("isolation-").tempdir()?;
+        let nonce = run
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("creating isolation probe nonce")?;
+        let query = format!(
+            "{{ container(platform: {}) {{ from(address: {}) {{ \
+             withEnvVariable(name: \"BUILDPOOL_ISOLATION_PROBE\", value: {}) {{ \
+             withExec(args: {}, expect: ANY) {{ id exitCode stdout stderr }} }} }} }} }}",
+            json!(worker.platform),
+            json!(isolation::IMAGE),
+            json!(nonce),
+            json!(command),
+        );
+        let result: ExecResult = self
+            .query(&query, "/container/from/withEnvVariable/withExec")
+            .await
+            .context("running worker network probe")?;
+        ensure!(
+            result.exit_code == 0 && result.stderr.is_empty(),
+            "worker network probe did not complete cleanly"
+        );
+        Ok(result.stdout)
+    }
+
+    async fn build_secret_args(&self) -> Result<String> {
+        let (secret_ids, policy) = if let Some(proxy) = &self.authorization.build {
+            let id: String = self
+                .query_variables(
+                    "query($proxy: String!, $name: String!) { setSecret(name: $name, plaintext: $proxy) { id } }",
+                    "/setSecret/id",
+                    &json!({"proxy": proxy.url(), "name": BUILD_PROXY_SECRET}),
+                )
+                .await
+                .context("registering the worker proxy secret")?;
+            (vec![id], proxy.cache_key.as_str())
+        } else {
+            (Vec::new(), "none")
+        };
+        Ok(format!(
+            "secrets: {}, buildArgs: [{{name: \"BUILDPOOL_EGRESS_POLICY\", value: {}}}]",
+            json!(secret_ids),
+            json!(policy)
+        ))
     }
 
     pub(crate) async fn execute(
@@ -250,8 +355,9 @@ impl Session {
             ),
             ContainerSource::DockerContext(path) => {
                 let prepare = Instant::now();
+                let args = self.build_secret_args().await?;
                 let container = self.query(
-                    &format!("{{ host {{ directory(path: {}, exclude: {}) {{ dockerBuild {{ sync }} }} }} }}",
+                    &format!("{{ host {{ directory(path: {}, exclude: {}) {{ dockerBuild({args}) {{ sync }} }} }} }}",
                         json!(path.to_str().context("Docker context path must be UTF-8")?), json!(private_files(path, internal_paths)?)),
                     "/host/directory/dockerBuild/sync",
                 ).await;
@@ -264,6 +370,24 @@ impl Session {
                 )
             }
         };
+        if self.authorization.build.is_some() {
+            // Dagger retains Docker build secret mounts on the returned container.
+            operations.push_str(&format!(
+                " withoutMount(path: {}) {{",
+                json!(format!("/run/secrets/{BUILD_PROXY_SECRET}"))
+            ));
+            pointer.push_str("/withoutMount");
+            depth += 1;
+        }
+        for name in PROXY_ENV {
+            operations.push_str(&format!(
+                " withoutEnvVariable(name: {}) {{ withoutSecretVariable(name: {}) {{",
+                json!(name),
+                json!(name)
+            ));
+            pointer.push_str("/withoutEnvVariable/withoutSecretVariable");
+            depth += 2;
+        }
         operations.push_str(&format!(" withDirectory(path: \"/workspace\", source: {}) {{ withWorkdir(path: \"/workspace\") {{", json!(source.id)));
         pointer.push_str("/withDirectory/withWorkdir");
         depth += 2;
@@ -275,6 +399,28 @@ impl Session {
             ));
             pointer.push_str("/withEnvVariable");
             depth += 1;
+        }
+        if let Some(proxy) = &self.authorization.run {
+            let id: String = self
+                .query(
+                    &format!(
+                        "{{ secret(uri: {}, cacheKey: {}) {{ id }} }}",
+                        json!(format!("env://{RUN_PROXY_ENV}")),
+                        json!(proxy.cache_key)
+                    ),
+                    "/secret/id",
+                )
+                .await
+                .context("registering the runtime proxy secret")?;
+            for variable in ["HTTPS_PROXY", "https_proxy"] {
+                operations.push_str(&format!(
+                    " withSecretVariable(name: {}, secret: {}) {{",
+                    json!(variable),
+                    json!(id),
+                ));
+                pointer.push_str("/withSecretVariable");
+                depth += 1;
+            }
         }
         for (name, path) in &job.caches {
             let (prefix, identity) = if source_scoped_caches.contains(name) {
@@ -328,10 +474,9 @@ impl Session {
         pointer.push_str("/withExec");
 
         let execution = Instant::now();
-        let value = self.query(&operations, &pointer).await;
+        let result = self.query(&operations, &pointer).await;
         timing.execution_request_ms = Some(milliseconds(execution.elapsed()));
-        let value: Value = value?;
-        let result: ExecResult = serde_json::from_value(value)?;
+        let result: ExecResult = result?;
         if result.exit_code == 0
             && let Some(output) = &job.output
         {
@@ -344,8 +489,8 @@ impl Session {
             worker: worker.name.clone(),
             slot,
             exit_code: result.exit_code,
-            stdout: result.stdout,
-            stderr: result.stderr,
+            stdout: self.authorization.redact(result.stdout),
+            stderr: self.authorization.redact(result.stderr),
             attempts: 1,
             wall_ms: 0,
             timing: Timing::default(),
@@ -521,15 +666,18 @@ mod tests {
             session_token: "test-token".into(),
         })
         .unwrap();
-        let result: String = client.query("{ result }", "/result").await.unwrap();
+        let result: String = client
+            .query("{ result }", "/result", &Value::Null)
+            .await
+            .unwrap();
         assert_eq!(result, "ok");
         let graphql = client
-            .query::<Value>("{ failed }", "/failed")
+            .query::<Value>("{ failed }", "/failed", &Value::Null)
             .await
             .unwrap_err();
         assert_eq!(graphql.to_string(), "Dagger query failed: engine error");
         let redirect = client
-            .query::<Value>("{ redirect }", "/redirect")
+            .query::<Value>("{ redirect }", "/redirect", &Value::Null)
             .await
             .unwrap_err();
         assert!(redirect.to_string().contains("unexpected redirect"));
