@@ -131,8 +131,7 @@ fn uses_a_signer_only_from_the_runtime_config() {
             .to_string()
             .contains("egress signing key must be outside")
     );
-    let db =
-        controller::Database::open(&dir.path().join("controller.sqlite"), &config).unwrap();
+    let db = controller::Database::open(&dir.path().join("controller.sqlite"), &config).unwrap();
     let root = dir.path().canonicalize().unwrap();
     let managed = Pool::managed(&config, db, "dagger".into(), &root);
     assert!(
