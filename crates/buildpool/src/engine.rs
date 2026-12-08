@@ -25,6 +25,7 @@ const STATIC_CONNECTION_TIMEOUT: Duration = Duration::from_secs(12);
 const MANAGED_CONNECTION_TIMEOUT: Duration = Duration::from_secs(25);
 // The isolation probes have a bounded, spaced retry for rate-limited rejects.
 const NETWORK_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+const ADMISSION_WITH_FALLBACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Pool {
     config: Config,
@@ -473,43 +474,61 @@ impl Pool {
             }
             for &spot_pass in passes {
                 let now = Instant::now();
-                let probes = stream::iter(
-                    candidates
-                        .iter()
-                        .chain(&cloud)
-                        .filter(|candidate| {
-                            matches_request(candidate, request, spot_first)
-                                && (!spot_first || spot_pass == is_spot(candidate))
-                                && errors
-                                    .get(&candidate.worker.name)
-                                    .is_none_or(|(until, _)| now >= *until)
-                        })
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-                .map(|candidate| async move {
-                    let Some(slot) = self.slots.try_acquire(&candidate.worker)? else {
-                        return Ok(None);
-                    };
-                    let budget = deadline.saturating_duration_since(Instant::now());
-                    let name = candidate.worker.name.clone();
-                    let connected = timeout(
-                        budget,
-                        self.connect(
-                            slot,
-                            candidate.target,
-                            job,
-                            &ticket.id,
-                            attempt,
-                            job_timeout,
-                        ),
-                    )
-                    .await
-                    .context("worker readiness timed out")
-                    .and_then(|result| result);
-                    Ok::<_, anyhow::Error>(Some((name, connected)))
-                })
-                .buffer_unordered(8);
+                let eligible: Vec<_> = candidates
+                    .iter()
+                    .chain(&cloud)
+                    .filter(|candidate| {
+                        matches_request(candidate, request, spot_first)
+                            && (!spot_first || spot_pass == is_spot(candidate))
+                            && errors
+                                .get(&candidate.worker.name)
+                                .is_none_or(|(until, _)| now >= *until)
+                    })
+                    .collect();
+                // Preserve first-ready placement when the remaining deadline is
+                // too short to make two separate admission attempts.
+                let trial_count = u32::try_from(eligible.len()).unwrap_or(u32::MAX);
+                let sequential_budget = ADMISSION_WITH_FALLBACK_TIMEOUT.saturating_mul(trial_count);
+                let remaining = deadline.saturating_duration_since(now);
+                let speculative = wait.is_zero() || remaining < sequential_budget;
+                let parallelism = if speculative { 8 } else { 1 };
+                let probes = stream::iter(eligible.iter().enumerate())
+                    .map(|(index, &candidate)| {
+                        let alternatives = &eligible[index + 1..];
+                        async move {
+                            let Some(slot) = self.slots.try_acquire(&candidate.worker)? else {
+                                return Ok(None);
+                            };
+                            let mut budget = deadline.saturating_duration_since(Instant::now());
+                            if !speculative {
+                                for other in alternatives {
+                                    let worker = &other.worker;
+                                    let free = self.slots.occupied(worker)?
+                                        < u32::from(worker.slots.get());
+                                    if free && !self.slots.worker_flags(&worker.name)?.0 {
+                                        budget = budget.min(ADMISSION_WITH_FALLBACK_TIMEOUT);
+                                        break;
+                                    }
+                                }
+                            }
+                            let connected = timeout(
+                                budget,
+                                self.connect(
+                                    slot,
+                                    candidate.target.clone(),
+                                    job,
+                                    &ticket.id,
+                                    attempt,
+                                    job_timeout,
+                                ),
+                            )
+                            .await
+                            .context("worker readiness timed out")
+                            .and_then(|result| result);
+                            Ok::<_, anyhow::Error>(Some((&candidate.worker.name, connected)))
+                        }
+                    })
+                    .buffer_unordered(parallelism);
                 tokio::pin!(probes);
                 while let Some(result) = probes.next().await {
                     let Some((name, connected)) = result? else {
@@ -524,7 +543,7 @@ impl Pool {
                         }
                         Err(error) => {
                             errors.insert(
-                                name,
+                                name.clone(),
                                 (
                                     Instant::now() + Duration::from_secs(5),
                                     format!("{error:#}"),
@@ -671,114 +690,4 @@ fn matches_request(candidate: &Candidate, request: &Request, spot_first: bool) -
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Networks;
-
-    const CONFIG: &str = r#"default_platform = "linux/amd64"
-[[workers]]
-name = "engine"
-provider = "mac"
-platform = "linux/amd64"
-slots = 1"#;
-
-    fn job(source: &Path, run: Network, build: Network) -> Job {
-        Job {
-            source: source.into(),
-            container: ContainerSource::Image("alpine".into()),
-            argv: vec!["true".into()],
-            env: Default::default(),
-            exclude: vec![],
-            caches: Default::default(),
-            output: None,
-            fresh: false,
-            network: Networks { run, build },
-        }
-    }
-
-    fn refusal(run: Network, build: Network) -> String {
-        let dir = tempfile::tempdir().unwrap();
-        let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
-        let mut job = job(dir.path(), run, build);
-        pool.prepare(&mut job, &RunOptions::default())
-            .unwrap_err()
-            .to_string()
-    }
-
-    fn allow() -> Network {
-        Network::Allow {
-            hosts: vec!["index.crates.io".into()],
-        }
-    }
-
-    #[test]
-    fn an_allow_job_is_refused_without_egress() {
-        assert_eq!(
-            refusal(allow(), Network::None {}),
-            "Buildpool requires an egress signing key for jobs that allow hosts"
-        );
-    }
-
-    #[test]
-    fn a_build_allow_with_an_image_source_is_refused() {
-        let message = refusal(Network::None {}, allow());
-        assert!(message.contains("has no build step"), "{message}");
-    }
-
-    #[test]
-    fn uses_a_signer_only_from_the_runtime_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = crate::egress::tests::fixture(dir.path());
-        let config_file = dir.path().join("buildpool.toml");
-        let config = format!(
-            "{CONFIG}\n[egress]\nsigning_key = {}\n",
-            serde_json::json!(key.signing_key)
-        );
-        std::fs::write(&config_file, &config).unwrap();
-        assert_eq!(Config::parse(&config).unwrap().workers.len(), 1);
-        let pool = Pool::from_config_file(&config_file, dir.path(), "dagger".into()).unwrap();
-        let worktree = dir.path().join("worktree");
-        std::fs::create_dir(&worktree).unwrap();
-        let mut submitted = job(&worktree, allow(), Network::None {});
-        pool.prepare(&mut submitted, &RunOptions::default())
-            .unwrap();
-        for key in ["HTTPS_PROXY", "https_proxy", "No_Proxy"] {
-            submitted.env.insert(key.into(), "invalid".into());
-            let error = pool
-                .prepare(&mut submitted, &RunOptions::default())
-                .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "proxy environment variables are managed by Buildpool"
-            );
-            submitted.env.clear();
-        }
-        submitted.source = dir.path().to_owned();
-        let error = pool
-            .prepare(&mut submitted, &RunOptions::default())
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("egress signing key must be outside")
-        );
-        submitted.source = worktree;
-        std::fs::write(dir.path().join("Dockerfile"), "FROM alpine").unwrap();
-        submitted.container = ContainerSource::DockerContext(dir.path().to_owned());
-        let error = pool
-            .prepare(&mut submitted, &RunOptions::default())
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("egress signing key must be outside")
-        );
-        let db =
-            controller::Database::open(&dir.path().join("controller.sqlite"), &config).unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let managed = Pool::managed(&config, db, "dagger".into(), &root);
-        assert!(
-            matches!(managed, Err(error) if error.to_string().contains("egress signing key must be outside"))
-        );
-    }
-}
+mod tests;

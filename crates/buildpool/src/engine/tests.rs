@@ -1,0 +1,140 @@
+use super::*;
+use crate::Networks;
+
+const CONFIG: &str = r#"default_platform = "linux/amd64"
+[[workers]]
+name = "engine"
+provider = "mac"
+platform = "linux/amd64"
+slots = 1"#;
+
+fn job(source: &Path, run: Network, build: Network) -> Job {
+    Job {
+        source: source.into(),
+        container: ContainerSource::Image("alpine".into()),
+        argv: vec!["true".into()],
+        env: Default::default(),
+        exclude: vec![],
+        caches: Default::default(),
+        output: None,
+        fresh: false,
+        network: Networks { run, build },
+    }
+}
+
+fn refusal(run: Network, build: Network) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(Config::parse(CONFIG).unwrap(), dir.path(), "dagger".into()).unwrap();
+    let mut job = job(dir.path(), run, build);
+    pool.prepare(&mut job, &RunOptions::default())
+        .unwrap_err()
+        .to_string()
+}
+
+fn allow() -> Network {
+    Network::Allow {
+        hosts: vec!["index.crates.io".into()],
+    }
+}
+
+#[test]
+fn an_allow_job_is_refused_without_egress() {
+    assert_eq!(
+        refusal(allow(), Network::None {}),
+        "Buildpool requires an egress signing key for jobs that allow hosts"
+    );
+}
+
+#[test]
+fn a_build_allow_with_an_image_source_is_refused() {
+    let message = refusal(Network::None {}, allow());
+    assert!(message.contains("has no build step"), "{message}");
+}
+
+#[tokio::test]
+async fn one_job_reserves_only_one_slot_during_admission() {
+    use std::{os::unix::fs::PermissionsExt, pin::pin};
+
+    let dir = tempfile::tempdir().unwrap();
+    let dagger = dir.path().join("dagger");
+    // Hold the Dagger handshake until the job is dropped.
+    std::fs::write(&dagger, "#!/bin/sh\nread -r _\n").unwrap();
+    std::fs::set_permissions(&dagger, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = Config::parse(&format!(
+        "{CONFIG}\n[[workers]]\nname = \"second\"\nprovider = \"mac\"\nplatform = \"linux/amd64\"\nslots = 1\nengine = \"tcp://127.0.0.1:1234\""
+    ))
+    .unwrap();
+    let pool = Pool::new(config, dir.path(), dagger).unwrap();
+
+    {
+        let mut run = pin!(pool.run(
+            job(dir.path(), Network::None {}, Network::None {}),
+            RunOptions::default()
+        ));
+        assert!(futures::poll!(run.as_mut()).is_pending());
+        let occupied: Vec<_> = pool
+            .workers()
+            .iter()
+            .map(|worker| pool.slots.occupied(worker).unwrap())
+            .collect();
+        assert_eq!(occupied, [1, 0]);
+    }
+
+    assert_eq!(pool.slots.occupied(&pool.workers()[0]).unwrap(), 0);
+}
+
+#[test]
+fn uses_a_signer_only_from_the_runtime_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = crate::egress::tests::fixture(dir.path());
+    let config_file = dir.path().join("buildpool.toml");
+    let config = format!(
+        "{CONFIG}\n[egress]\nsigning_key = {}\n",
+        serde_json::json!(key.signing_key)
+    );
+    std::fs::write(&config_file, &config).unwrap();
+    assert_eq!(Config::parse(&config).unwrap().workers.len(), 1);
+    let pool = Pool::from_config_file(&config_file, dir.path(), "dagger".into()).unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    let mut submitted = job(&worktree, allow(), Network::None {});
+    pool.prepare(&mut submitted, &RunOptions::default())
+        .unwrap();
+    for key in ["HTTPS_PROXY", "https_proxy", "No_Proxy"] {
+        submitted.env.insert(key.into(), "invalid".into());
+        let error = pool
+            .prepare(&mut submitted, &RunOptions::default())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "proxy environment variables are managed by Buildpool"
+        );
+        submitted.env.clear();
+    }
+    submitted.source = dir.path().to_owned();
+    let error = pool
+        .prepare(&mut submitted, &RunOptions::default())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("egress signing key must be outside")
+    );
+    submitted.source = worktree;
+    std::fs::write(dir.path().join("Dockerfile"), "FROM alpine").unwrap();
+    submitted.container = ContainerSource::DockerContext(dir.path().to_owned());
+    let error = pool
+        .prepare(&mut submitted, &RunOptions::default())
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("egress signing key must be outside")
+    );
+    let db = controller::Database::open(&dir.path().join("controller.sqlite"), &config).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let managed = Pool::managed(&config, db, "dagger".into(), &root);
+    assert!(
+        matches!(managed, Err(error) if error.to_string().contains("egress signing key must be outside"))
+    );
+}
