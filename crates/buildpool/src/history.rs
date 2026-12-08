@@ -9,6 +9,8 @@ use std::{fs, path::Path};
 pub struct Timing {
     pub queue_ms: u64,
     pub connection_ms: Option<u64>,
+    pub dagger_session_ms: Option<u64>,
+    pub network_checks_ms: Option<u64>,
     pub aws_start_to_ready_ms: Option<u64>,
     pub source_sync_ms: Option<u64>,
     pub source_uploaded_bytes: Option<u64>,
