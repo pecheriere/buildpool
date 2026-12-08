@@ -41,6 +41,8 @@ struct Connected {
     slot: Slot,
     target: Option<Target>,
     connection_ms: u64,
+    dagger_session_ms: u64,
+    network_checks_ms: u64,
 }
 
 impl Pool {
@@ -270,6 +272,8 @@ impl Pool {
                 slot,
                 target,
                 connection_ms,
+                dagger_session_ms,
+                network_checks_ms,
             } = match connection {
                 Ok(connection) => connection,
                 Err(error) => {
@@ -286,6 +290,8 @@ impl Pool {
             report.provider = Some(slot.worker.provider);
             report.market = target.as_ref().map(|target| target.market);
             report.timing.connection_ms = Some(connection_ms);
+            report.timing.dagger_session_ms = Some(dagger_session_ms);
+            report.timing.network_checks_ms = Some(network_checks_ms);
             report.timing.aws_start_to_ready_ms = target
                 .as_ref()
                 .and_then(|target| target.capacity_requested_ms)
@@ -599,44 +605,52 @@ impl Pool {
         } else {
             STATIC_CONNECTION_TIMEOUT
         };
-        let (session, tunnel, verify_proxy) = timeout(connection_timeout, async {
-            let mut tunnel = None;
-            if let Some(target) = &target {
-                let aws = self
-                    .config
-                    .aws
-                    .as_ref()
-                    .context("AWS worker without AWS configuration")?;
-                if let Some(suffix) = &aws.tailscale_dns_suffix {
-                    slot.worker.engine = Some(format!(
-                        "tcp://buildpool-{}.{suffix}:{}",
-                        target.id, target.port
-                    ));
-                } else {
-                    let port = target.port.try_into()?;
-                    let session = Tunnel::open(aws, &target.id, port).await?;
-                    slot.worker.engine = Some(session.endpoint.clone());
-                    tunnel = Some(session);
+        let (session, tunnel, verify_proxy, dagger_session_ms) =
+            timeout(connection_timeout, async {
+                let mut tunnel = None;
+                if let Some(target) = &target {
+                    let aws = self
+                        .config
+                        .aws
+                        .as_ref()
+                        .context("AWS worker without AWS configuration")?;
+                    if let Some(suffix) = &aws.tailscale_dns_suffix {
+                        slot.worker.engine = Some(format!(
+                            "tcp://buildpool-{}.{suffix}:{}",
+                            target.id, target.port
+                        ));
+                    } else {
+                        let port = target.port.try_into()?;
+                        let session = Tunnel::open(aws, &target.id, port).await?;
+                        slot.worker.engine = Some(session.endpoint.clone());
+                        tunnel = Some(session);
+                    }
                 }
-            }
-            let authorization = self.egress.as_ref().map_or_else(
-                || Ok(JobEgress::default()),
-                |egress| egress.issue(&job.network, job_id, attempt, job_timeout),
-            )?;
-            let verify_proxy = authorization.needs_proxy();
-            let session = Session::open(
-                &self.dagger,
-                &slot.worker,
-                &job.source,
-                job_id,
-                attempt,
-                authorization,
-            )
-            .await?;
-            Ok::<_, anyhow::Error>((session, tunnel, verify_proxy))
-        })
-        .await
-        .context("engine connection timed out")??;
+                let authorization = self.egress.as_ref().map_or_else(
+                    || Ok(JobEgress::default()),
+                    |egress| egress.issue(&job.network, job_id, attempt, job_timeout),
+                )?;
+                let verify_proxy = authorization.needs_proxy();
+                let session_start = Instant::now();
+                let session = Session::open(
+                    &self.dagger,
+                    &slot.worker,
+                    &job.source,
+                    job_id,
+                    attempt,
+                    authorization,
+                )
+                .await?;
+                Ok::<_, anyhow::Error>((
+                    session,
+                    tunnel,
+                    verify_proxy,
+                    milliseconds(session_start.elapsed()),
+                ))
+            })
+            .await
+            .context("engine connection timed out")??;
+        let checks_start = Instant::now();
         timeout(NETWORK_ADMISSION_TIMEOUT, async {
             session.probe_isolation(&slot.worker).await?;
             if verify_proxy {
@@ -653,6 +667,8 @@ impl Pool {
             slot,
             target,
             connection_ms: milliseconds(start.elapsed()),
+            dagger_session_ms,
+            network_checks_ms: milliseconds(checks_start.elapsed()),
         })
     }
 }

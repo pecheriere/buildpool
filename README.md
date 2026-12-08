@@ -34,6 +34,7 @@ job_id=$(buildpool run --detach --source . --image alpine:3.22 -- uname -m)
 buildpool jobs list
 buildpool jobs watch "$job_id"
 buildpool jobs attempts "$job_id"
+buildpool jobs timings "$job_id"
 buildpool stats --since-seconds 604800
 buildpool config show
 buildpool config max-in-flight 8
@@ -42,9 +43,11 @@ buildpool config apply buildpool.toml --expect-version 1
 
 The server reads source and Docker contexts from its own filesystem and writes exports there. Those paths must be under `--workspace-root`. Use `buildpool jobs cancel ID` to cancel queued or active work. Queued jobs survive a restart. Jobs in progress at shutdown or found in progress on restart are marked interrupted, with pending cancellation preserved. Config changes require an empty queue and no active jobs. The database keeps all config versions and each job's version.
 
-The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events. Command stdout and stderr are available when the result is ready.
+The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events. Command stdout and stderr are available when the result is ready.
 
 SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
+
+`buildpool jobs timings ID` separates time waiting for the controller to claim the job, time from claim to first start, and wall time after first start, including any retries. Active jobs show elapsed time in these broad phases. Individual phase durations become available when an attempt is recorded. The report shows the time before the selected connection and any attempt time left over after the recorded phases. Connection and network checks are part of admission. EC2 wake to ready can overlap them. Use `--json` for the full timing snapshot. Existing history supplies the job stages and combined connection time. New attempts also record Dagger session and network-check time separately.
 
 ```sql
 SELECT j.job_id, j.status, j.elapsed_ms, a.number, a.outcome,

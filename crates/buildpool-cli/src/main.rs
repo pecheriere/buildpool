@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 use buildpool::{
     Config, ContainerSource, Job, JobResult, Network, Networks, Output, Pool, Provider, RunOptions,
-    controller::{self, Client, ControllerCapacity, ControllerConfig, ServeOptions, Submission},
+    controller::{
+        self, Client, ControllerCapacity, ControllerConfig, JobTimings, ServeOptions, Submission,
+    },
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
@@ -161,6 +163,12 @@ enum Jobs {
     Attempts {
         id: i64,
     },
+    /// Show where a job spent its time, including a job still in progress.
+    Timings {
+        id: i64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -279,6 +287,14 @@ async fn run(cli: Cli) -> Result<u8> {
                 Jobs::Show { id } => print_json(&client.job(id).await?)?,
                 Jobs::Cancel { id } => print_json(&client.cancel(id).await?)?,
                 Jobs::Attempts { id } => print_json(&client.attempts(id).await?)?,
+                Jobs::Timings { id, json } => {
+                    let report = client.timings(id).await?;
+                    if json {
+                        print_json(&report)?;
+                    } else {
+                        print_job_timings(&report);
+                    }
+                }
                 Jobs::Watch { id, timings } => {
                     return wait_for_job(&client, id, timings, false).await;
                 }
@@ -478,6 +494,57 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
     serde_json::to_writer_pretty(io::stdout().lock(), value)?;
     println!();
     Ok(())
+}
+
+fn print_duration(label: &str, duration_ms: Option<u64>) {
+    if let Some(ms) = duration_ms {
+        if ms < 1_000 {
+            println!("{label:<32} {ms} ms");
+        } else {
+            println!("{label:<32} {}.{:03} s", ms / 1_000, ms % 1_000);
+        }
+    }
+}
+
+fn print_job_timings(report: &JobTimings) {
+    let job = &report.job;
+    println!("Job {}  {}", job.id, job.status);
+    let elapsed_label = if job.is_terminal() {
+        "Elapsed"
+    } else {
+        "Elapsed so far"
+    };
+    print_duration(elapsed_label, report.elapsed_ms);
+    print_duration("Time to first start", report.first_start_wait_ms);
+    print_duration("  Controller queue", report.controller_queue_ms);
+    print_duration("  Worker admission", report.admission_ms);
+    print_duration("After first start", report.after_first_start_ms);
+
+    for record in &report.attempts {
+        let attempt = &record.attempt;
+        let timing = &attempt.timing;
+        println!(
+            "\nAttempt {}  {:?}  {}",
+            attempt.attempt,
+            attempt.outcome,
+            attempt.worker.as_deref().unwrap_or("worker unrecorded")
+        );
+        print_duration("Attempt elapsed", Some(timing.total_ms));
+        print_duration("Attempt wait and admission", Some(timing.queue_ms));
+        print_duration("  Before selected connection", record.before_connection_ms);
+        print_duration("  Connection and checks", timing.connection_ms);
+        print_duration("    Dagger session", timing.dagger_session_ms);
+        print_duration("    Network and proxy checks", timing.network_checks_ms);
+        print_duration(
+            "  EC2 wake to ready (overlaps)",
+            timing.aws_start_to_ready_ms,
+        );
+        print_duration("Source sync", timing.source_sync_ms);
+        print_duration("Environment setup", timing.environment_ms);
+        print_duration("Command request", timing.execution_request_ms);
+        print_duration("Export", timing.export_ms);
+        print_duration("Unattributed attempt time", record.unattributed_ms);
+    }
 }
 
 fn print_result(result: JobResult, timings: bool) -> Result<u8> {

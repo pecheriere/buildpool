@@ -1,4 +1,4 @@
-use super::{ControllerCapacity, ControllerConfig, JobView, Submission};
+use super::{ControllerCapacity, ControllerConfig, JobTimings, JobView, Submission};
 use crate::{Attempt, JobResult, Stats};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, Url};
@@ -106,6 +106,11 @@ impl Client {
 
     pub async fn attempts(&self, id: i64) -> Result<Vec<Attempt>> {
         self.request(Method::GET, &format!("/v1/jobs/{id}/attempts"), None::<&()>)
+            .await
+    }
+
+    pub async fn timings(&self, id: i64) -> Result<JobTimings> {
+        self.request(Method::GET, &format!("/v1/jobs/{id}/timings"), None::<&()>)
             .await
     }
 

@@ -1,5 +1,5 @@
 use super::{
-    ControllerCapacity, ControllerConfig, Database, JobEvent, JobView, Submission,
+    ControllerCapacity, ControllerConfig, Database, JobEvent, JobTimings, JobView, Submission,
     database::Claimed,
 };
 use crate::{Attempt, ContainerSource, JobResult, Pool, Stats, queue::Ticket};
@@ -131,6 +131,7 @@ fn router(state: App) -> Router {
         .route("/v1/jobs/{id}/result", get(get_result))
         .route("/v1/jobs/{id}/events", get(events))
         .route("/v1/jobs/{id}/attempts", get(attempts))
+        .route("/v1/jobs/{id}/timings", get(timings))
         .route("/v1/stats", get(stats))
         .route("/v1/config", get(get_config).put(put_config))
         .route("/v1/capacity", get(get_capacity).put(put_capacity))
@@ -350,6 +351,10 @@ async fn put_config(
 async fn attempts(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<Vec<Attempt>>> {
     state.database.job(id)?.ok_or_else(not_found)?;
     Ok(Json(state.database.attempts(id)?))
+}
+
+async fn timings(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobTimings>> {
+    Ok(Json(state.database.timings(id)?.ok_or_else(not_found)?))
 }
 
 #[derive(Deserialize)]

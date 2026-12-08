@@ -1,4 +1,4 @@
-use crate::{Job, RunOptions};
+use crate::{Attempt, Job, RunOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::num::NonZeroUsize;
@@ -30,6 +30,57 @@ impl JobView {
             self.status.as_str(),
             "succeeded" | "failed" | "cancelled" | "interrupted"
         )
+    }
+}
+
+/// A snapshot of a job's wall time and the attempt timings recorded so far.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobTimings {
+    pub job: JobView,
+    pub observed_ms: i64,
+    pub elapsed_ms: Option<u64>,
+    pub first_start_wait_ms: Option<u64>,
+    pub controller_queue_ms: Option<u64>,
+    pub admission_ms: Option<u64>,
+    pub after_first_start_ms: Option<u64>,
+    pub attempts: Vec<JobAttemptTimings>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobAttemptTimings {
+    #[serde(flatten)]
+    pub attempt: Attempt,
+    /// Queue and admission time outside the selected connection. Includes any controller wait.
+    pub before_connection_ms: Option<u64>,
+    /// Attempt wall time outside the recorded wait, sync, setup, command, and export spans.
+    pub unattributed_ms: Option<u64>,
+}
+
+impl From<Attempt> for JobAttemptTimings {
+    fn from(attempt: Attempt) -> Self {
+        let timing = &attempt.timing;
+        let before_connection_ms = timing
+            .connection_ms
+            .and_then(|connection| timing.queue_ms.checked_sub(connection));
+        let unattributed_ms = timing
+            .total_ms
+            .checked_sub(timing.queue_ms)
+            .and_then(|time| {
+                [
+                    timing.source_sync_ms,
+                    timing.environment_ms,
+                    timing.execution_request_ms,
+                    timing.export_ms,
+                ]
+                .into_iter()
+                .flatten()
+                .try_fold(time, u64::checked_sub)
+            });
+        Self {
+            attempt,
+            before_connection_ms,
+            unattributed_ms,
+        }
     }
 }
 

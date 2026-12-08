@@ -1,4 +1,4 @@
-use super::{ControllerConfig, JobEvent, JobView, Submission};
+use super::{ControllerConfig, JobEvent, JobTimings, JobView, Submission};
 use crate::{
     Attempt, Config, JobResult,
     queue::{Request, now_ms},
@@ -15,6 +15,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+
+#[cfg(test)]
+mod timings_tests;
 
 pub(crate) struct Claimed {
     pub id: i64,
@@ -131,6 +134,17 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobView> {
         slot: row.get(7)?,
         error: row.get(8)?,
     })
+}
+
+fn attempts_for(conn: &Connection, id: i64) -> Result<Vec<Attempt>> {
+    let mut stmt = conn.prepare("SELECT record FROM attempts WHERE job_id=?1 ORDER BY number")?;
+    let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
+    rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+}
+
+fn duration_ms(from: i64, to: i64) -> Option<u64> {
+    to.checked_sub(from)
+        .and_then(|span| u64::try_from(span).ok())
 }
 
 fn event(connection: &Connection, job: i64, kind: &str, data: &Value) -> Result<()> {
@@ -562,11 +576,53 @@ impl Database {
     }
 
     pub(crate) fn attempts(&self, id: i64) -> Result<Vec<Attempt>> {
+        self.read(|conn| attempts_for(conn, id))
+    }
+
+    pub(crate) fn timings(&self, id: i64) -> Result<Option<JobTimings>> {
         self.read(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT record FROM attempts WHERE job_id=?1 ORDER BY number")?;
-            let rows = stmt.query_map([id], |row| row.get::<_, String>(0))?;
-            rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+            let Some((job, claimed_ms)) = conn
+                .query_row(
+                    &format!(
+                        "SELECT {JOB_FIELDS}, (SELECT at_ms FROM events \
+                        WHERE job_id=?1 AND kind='scheduling' ORDER BY id LIMIT 1) \
+                        FROM jobs WHERE id=?1"
+                    ),
+                    [id],
+                    |row| Ok((job_row(row)?, row.get::<_, Option<i64>>(9)?)),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let observed_ms = timestamp_ms(now_ms());
+            let end_ms = job.finished_ms.unwrap_or(observed_ms);
+            let before_start_ms = job.started_ms.unwrap_or(end_ms);
+            let attempts = attempts_for(conn, id)?;
+            let queue_end_ms = claimed_ms.or_else(|| {
+                (job.started_ms.is_none()
+                    && attempts.is_empty()
+                    && matches!(job.status.as_str(), "queued" | "cancelled" | "failed"))
+                .then_some(end_ms)
+            });
+            Ok(Some(JobTimings {
+                elapsed_ms: duration_ms(job.submitted_ms, end_ms),
+                first_start_wait_ms: job
+                    .started_ms
+                    .and_then(|started| duration_ms(job.submitted_ms, started)),
+                controller_queue_ms: queue_end_ms
+                    .filter(|end| *end <= before_start_ms)
+                    .and_then(|end| duration_ms(job.submitted_ms, end)),
+                admission_ms: claimed_ms
+                    .filter(|claimed| *claimed >= job.submitted_ms)
+                    .and_then(|claimed| duration_ms(claimed, before_start_ms)),
+                after_first_start_ms: job
+                    .started_ms
+                    .and_then(|started| duration_ms(started, end_ms)),
+                job,
+                observed_ms,
+                attempts: attempts.into_iter().map(Into::into).collect(),
+            }))
         })
     }
 
@@ -597,7 +653,7 @@ mod tests {
     use super::*;
     use crate::{ContainerSource, Job, Network, Networks};
 
-    const CONFIG: &str = r#"default_platform = "linux/amd64"
+    pub(super) const CONFIG: &str = r#"default_platform = "linux/amd64"
 [[workers]]
 name = "engine"
 provider = "mac"
