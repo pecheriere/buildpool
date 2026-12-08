@@ -28,7 +28,7 @@ default-deny and the Foreman client can deploy together.
 
 **[call]** First available means the first *ready, compatible* slot that the scheduler can claim. A stopped instance contributes no ready slots. A worker with the wrong architecture or missing execution capability cannot take the job. If all compatible slots are busy, the submission waits for a slot until its queue deadline.
 
-Direct mode uses OS locks in one shared state directory across invocations. It checks engine readiness concurrently and skips unavailable engines. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
+Direct mode uses OS locks in one shared state directory across invocations. A job normally reserves one slot at a time as it checks readiness. If a short deadline would prevent sequential admission attempts, it checks alternate workers concurrently. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
 
 **[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records jobs already in progress as interrupted. Keep the controller reachable independently of any worker pool that can scale to zero.
 

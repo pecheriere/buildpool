@@ -15,7 +15,7 @@ buildpool --config buildpool.toml workers
 buildpool --config buildpool.toml run --platform linux/amd64 --image alpine:3.22 -- uname -m
 ```
 
-Run with `--provider mac` or `--provider aws` to constrain placement. Without a provider filter, the first reachable compatible worker with a free slot wins. Configure the same platform on eligible workers when you want either machine to produce the same target binary.
+Run with `--provider mac` or `--provider aws` to constrain placement. Buildpool normally reserves one compatible slot at a time while it connects and checks worker isolation. If the deadline is too close for separate admission attempts, it can check alternate workers concurrently. Configure the same platform on eligible workers when you want either machine to produce the same target binary.
 
 ## Controller and job history
 
@@ -44,7 +44,7 @@ The server reads source and Docker contexts from its own filesystem and writes e
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events. Command stdout and stderr are available when the result is ready.
 
-SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
+SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
 
 ```sql
 SELECT j.job_id, j.status, j.elapsed_ms, a.number, a.outcome,

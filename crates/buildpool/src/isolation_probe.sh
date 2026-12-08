@@ -45,15 +45,19 @@ check() {
     esac
 }
 
-results=$(
-    for probe in internet engine ssh metadata dns; do
-        check "$probe" &
+spaced_checks() {
+    # The worker's ICMP reject replies are rate-limited per destination.
+    # Space checks from the same container so each can see its own reject.
+    for probe in internet engine ssh metadata; do
+        check "$probe"
+        sleep 1
     done
-    wait
-)
+    check dns
+}
 
-# Linux can rate-limit the ICMP replies to concurrent probes. Retry only
-# when there was a timeout and every other result was a positive reject.
+results=$(spaced_checks)
+
+# Retry a lost reply only if every other result was a positive reject.
 retry=no
 while IFS='=' read -r probe outcome; do
     case "$outcome" in
@@ -66,11 +70,7 @@ $results
 EOF
 
 if [ "$retry" = yes ]; then
-    for probe in internet engine ssh metadata; do
-        check "$probe"
-        sleep 1
-    done
-    check dns
+    spaced_checks
 else
     printf '%s\n' "$results"
 fi
