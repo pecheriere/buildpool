@@ -311,7 +311,7 @@ impl TransferAccess<'_> {
             .credentials()
             .context("no credentials for the storage blob reader")?;
         Ok((
-            format!("{}/{}", storage.host, cache.prefix),
+            format!("{}/{prefix}", storage.host),
             json!({
                 "base": format!("https://{}/{prefix}", storage.host),
                 "region": storage.settings.region,

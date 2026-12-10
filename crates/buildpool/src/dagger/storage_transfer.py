@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,9 @@ MAX_TREE = 512 * 1024 * 1024
 MAX_ARTIFACT = 1024 * 1024 * 1024
 MAX_CACHE = 2 * 1024 * 1024 * 1024
 MAX_ENTRIES = 100_000
+MAX_ENTRY_BYTES = 16 * 1024
+MAX_BLOB = 100 * 1024 * 1024
+GIT_DEADLINE = 90
 FETCHERS = 8
 SOURCE = Path("/transfer/workspace")
 ARTIFACT = Path("/artifact")
@@ -31,7 +35,7 @@ def curl(url, *args, credentials=None):
             "header": f"x-amz-security-token: {credentials['token']}",
         })
         args = (*args, "--header", "x-amz-content-sha256: UNSIGNED-PAYLOAD")
-    subprocess.run(
+    response = subprocess.run(
         ["curl", "--disable", "--config", "-", "--fail", "--silent",
          "--proto", "=https", "--connect-timeout", "15", "--write-out", "%{http_code}", *args],
         input="".join(f"{key} = {json.dumps(value)}\n" for key, value in config.items()).encode(),
@@ -39,6 +43,9 @@ def curl(url, *args, credentials=None):
         stderr=subprocess.DEVNULL,
         check=True,
     )
+    status = response.stdout
+    if len(status) != 3 or not status.isdigit() or not status.startswith(b"2"):
+        raise subprocess.CalledProcessError(22, response.args, output=status)
 
 
 def report_transfer_error(error):
@@ -47,15 +54,20 @@ def report_transfer_error(error):
         print(json.dumps({"curl_status": error.returncode, "http_status": int(status)}))
 
 
-def git(store, *args, alternates=False, **options):
+def git_environment(alternates):
     environment = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1",
                    "GIT_CONFIG_GLOBAL": "/dev/null"}
     if alternates and CACHE.is_dir():
         environment["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(CACHE)
+    return environment
+
+
+def git(store, *args, alternates=False, **options):
     return subprocess.run(
         ["git", "--no-replace-objects", "-C", store, *args],
-        env=environment,
+        env=git_environment(alternates),
         stderr=subprocess.DEVNULL,
+        timeout=GIT_DEADLINE,
         check=True,
         **options,
     )
@@ -63,17 +75,25 @@ def git(store, *args, alternates=False, **options):
 
 def tree_entries(store, revision):
     # Plain ls-tree quotes names containing line breaks or tabs.
-    listing = store / "buildpool-tree"
-    with listing.open("wb") as output:
-        git(store, "ls-tree", "-r", revision, stdout=output)
     files = Counter()
-    with listing.open("rb") as entries:
-        for count, entry in enumerate(entries, 1):
-            if count > MAX_ENTRIES:
-                raise ValueError("source tree has too many entries")
-            _, kind, oid = entry.split(b"\t", 1)[0].decode("ascii").split()
-            if kind == "blob":
-                files[oid] += 1
+    command = ["git", "--no-replace-objects", "-C", store, "ls-tree", "-r", revision]
+    with subprocess.Popen(command, env=git_environment(False),
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as listing:
+        try:
+            for count in range(MAX_ENTRIES + 1):
+                entry = listing.stdout.readline(MAX_ENTRY_BYTES + 1)
+                if not entry:
+                    break
+                if count == MAX_ENTRIES or len(entry) > MAX_ENTRY_BYTES:
+                    raise ValueError("source tree exceeds its enumeration limits")
+                _, kind, oid = entry.split(b"\t", 1)[0].decode("ascii").split()
+                if kind == "blob":
+                    files[oid] += 1
+            if listing.wait(timeout=GIT_DEADLINE):
+                raise ValueError("could not enumerate the source tree")
+        finally:
+            if listing.poll() is None:
+                listing.kill()
     return files
 
 
@@ -150,7 +170,7 @@ def materialize_blobs(store, files, credentials):
             batch = missing[index:index + FETCHERS]
             transfers = {
                 oid: workers.submit(fetch_blob, store, oid, credentials,
-                                    (MAX_TREE - size) // files[oid])
+                                    min(MAX_BLOB, (MAX_TREE - size) // files[oid]))
                 for oid in batch
             }
             for oid, transfer in transfers.items():
@@ -211,7 +231,7 @@ def fetch(url, revision, credentials):
         except subprocess.CalledProcessError as error:
             report_transfer_error(error)
             return 11
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
             return 11
 
 
@@ -234,6 +254,11 @@ if __name__ == "__main__":
     url = os.environ.pop("BUILDPOOL_STORAGE_URL")
     action = sys.argv[1]
     if action == "fetch":
+        # Git resolves compressed objects before it can verify the checkout.
+        # Bound allocations, temporary files, and CPU even for malformed packs.
+        resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_TREE, MAX_TREE))
+        resource.setrlimit(resource.RLIMIT_CPU, (GIT_DEADLINE, GIT_DEADLINE))
         blob_credentials = json.loads(os.environ.pop("BUILDPOOL_BLOBS", "null"))
         sys.exit(fetch(url, sys.argv[2], blob_credentials))
     sys.exit(publish(url))

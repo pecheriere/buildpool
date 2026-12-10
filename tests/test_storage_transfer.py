@@ -17,6 +17,7 @@ HELPER = ROOT / "crates/buildpool/src/dagger/storage_transfer.py"
 SPEC = importlib.util.spec_from_file_location("storage_transfer", HELPER)
 transfer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(transfer)
+curl_transfer = transfer.curl
 
 
 class StorageTransferTest(unittest.TestCase):
@@ -92,6 +93,22 @@ class StorageTransferTest(unittest.TestCase):
         self.assertIsNone(stats)
         self.assertFalse((self.cache / oid[:2] / oid[2:]).exists())
         self.assertFalse(self.source.exists())
+
+    def test_oversized_tree_is_rejected_before_reading_blobs(self):
+        revision, staged = self.stage("many-entries", b"changed\n")
+        with patch.object(transfer, "MAX_ENTRIES", 1):
+            code, stats = self.fetch(revision, staged)
+        self.assertNotEqual(code, 0)
+        self.assertIsNone(stats)
+        self.assertEqual(self.requests, [str(staged / "trees.pack")])
+        self.assertFalse(self.source.exists())
+
+    def test_redirect_is_not_a_successful_artifact_upload(self):
+        reply = subprocess.CompletedProcess(["curl"], 0, stdout=b"302")
+        with patch.object(transfer.subprocess, "run", return_value=reply):
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                curl_transfer("https://example.invalid/artifact", "--upload-file", "artifact")
+        self.assertEqual(failure.exception.stdout, b"302")
 
 
 if __name__ == "__main__":
