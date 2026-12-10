@@ -24,6 +24,8 @@ mod job;
 mod queue;
 #[cfg(feature = "engine")]
 mod slots;
+#[cfg(feature = "engine")]
+mod source_files;
 
 pub use config::{AwsConfig, AwsFleet, AwsInstance, Config, Market, Provider, Worker};
 #[cfg(feature = "engine")]

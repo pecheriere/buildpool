@@ -1,9 +1,10 @@
 use crate::aws::{Aws, InstanceState, Tunnel};
-use crate::dagger::{self, Session};
+use crate::dagger::{self, Session, SourceSettings};
 use crate::egress::{Egress, JobEgress};
 use crate::fleet::{self, Candidate, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
+use crate::source_files::SourceFiles;
 use crate::{
     Attempt, AwsConfig, Config, ContainerSource, Job, JobResult, Market, Network, Outcome,
     Provider, RunOptions, Stats, Timing, Worker, controller, history,
@@ -31,6 +32,7 @@ pub struct Pool {
     config: Config,
     egress: Option<Egress>,
     slots: Slots,
+    source_files: Option<SourceFiles>,
     dagger: PathBuf,
     aws: OnceCell<Aws>,
 }
@@ -52,6 +54,7 @@ impl Pool {
             config,
             egress: None,
             slots: Slots::open(state)?,
+            source_files: None,
             dagger,
             aws: OnceCell::new(),
         })
@@ -61,10 +64,10 @@ impl Pool {
     pub fn from_config_file(path: &Path, state: &Path, dagger: PathBuf) -> Result<Self> {
         let contents =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let (config, egress) =
-            runtime_config(&contents).with_context(|| format!("validating {}", path.display()))?;
-        let mut pool = Self::new(config, state, dagger)?;
-        pool.egress = egress;
+        let config = Config::parse_file(&contents)
+            .with_context(|| format!("validating {}", path.display()))?;
+        let mut pool = Self::new(config.pool, state, dagger)?;
+        pool.egress = config.egress.map(Egress::load).transpose()?;
         Ok(pool)
     }
 
@@ -74,14 +77,27 @@ impl Pool {
         dagger: PathBuf,
         workspace_root: &Path,
     ) -> Result<Self> {
-        let (config, egress) = runtime_config(contents)?;
+        let config = Config::parse_file(contents)?;
+        let egress = config.egress.map(Egress::load).transpose()?;
         if let Some(signer) = &egress {
             signer.ensure_key_outside(workspace_root)?;
         }
+        let source_files = if config.source_file_cache {
+            match SourceFiles::new(workspace_root) {
+                Ok(cache) => Some(cache),
+                Err(error) => {
+                    eprintln!("buildpool: source file cache unavailable: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
-            config,
+            config: config.pool,
             egress,
             slots: Slots::Sqlite(database),
+            source_files,
             dagger,
             aws: OnceCell::new(),
         })
@@ -309,8 +325,11 @@ impl Pool {
                             &slot.worker,
                             slot.number,
                             &mut report.timing,
-                            &internal_paths,
-                            &self.config.source_scoped_caches,
+                            SourceSettings {
+                                internal_paths: &internal_paths,
+                                scoped_caches: &self.config.source_scoped_caches,
+                                files: self.source_files.as_ref(),
+                            },
                         ),
                     ) => Some(outcome),
                 },
@@ -639,6 +658,7 @@ impl Pool {
                     job_id,
                     attempt,
                     authorization,
+                    self.source_files.as_ref().map(SourceFiles::client_state),
                 )
                 .await?;
                 Ok::<_, anyhow::Error>((
@@ -671,11 +691,6 @@ impl Pool {
             network_checks_ms: milliseconds(checks_start.elapsed()),
         })
     }
-}
-
-fn runtime_config(contents: &str) -> Result<(Config, Option<Egress>)> {
-    let (config, egress) = Config::parse_file(contents)?;
-    Ok((config, egress.map(Egress::load).transpose()?))
 }
 
 fn is_spot(candidate: &Candidate) -> bool {

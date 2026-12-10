@@ -1,6 +1,8 @@
 default_platform = "linux/arm64"
 # Give timestamp-sensitive build artifacts their own cache for each source tree.
 source_scoped_caches = ["target"]
+# Reuse incremental source transfers across paths in controller mode. Needs rsync.
+# source_file_cache = true
 
 # An isolated worker only accepts HTTPS hosts a job explicitly lists.
 # Set an absolute path to the controller's mode-0600 Ed25519 private key.

@@ -1,4 +1,5 @@
 use crate::egress::{Egress, JobEgress, RUN_PROXY_ENV};
+use crate::source_files::SourceFiles;
 use crate::{
     ContainerSource, Job, JobResult, Output, Timing, Worker, isolation, queue::milliseconds,
 };
@@ -65,12 +66,19 @@ pub(crate) struct Session {
     authorization: JobEgress,
 }
 
+pub(crate) struct SourceSettings<'a> {
+    pub(crate) internal_paths: &'a [PathBuf],
+    pub(crate) scoped_caches: &'a HashSet<String>,
+    pub(crate) files: Option<&'a SourceFiles>,
+}
+
 #[derive(serde::Deserialize)]
 struct ConnectParams {
     port: NonZeroU16,
     session_token: String,
 }
 
+#[derive(Clone)]
 struct SessionClient {
     http: reqwest::Client,
     endpoint: String,
@@ -148,6 +156,25 @@ impl SessionClient {
             .with_context(|| format!("Dagger returned no data at {key}"))?;
         Ok(serde_json::from_value(value.clone())?)
     }
+
+    async fn import_source(
+        &self,
+        path: &Path,
+        excludes: &[String],
+        fields: &str,
+        refresh: bool,
+    ) -> Result<ImportedSource> {
+        self.query(
+            &format!(
+                "{{ host {{ directory(path: {}, exclude: {}, gitignore: true, noCache: {refresh}) {{ {fields} }} }} }}",
+                json!(path.to_str().context("source path must be UTF-8")?),
+                json!(excludes),
+            ),
+            "/host/directory",
+            &Value::Null,
+        )
+        .await
+    }
 }
 
 impl Session {
@@ -158,6 +185,7 @@ impl Session {
         job_id: &str,
         attempt: u16,
         authorization: JobEgress,
+        stable_state: Option<PathBuf>,
     ) -> Result<Self> {
         let mut command = Command::new(dagger);
         command.args(["session", "--workdir"]).arg(source);
@@ -182,6 +210,9 @@ impl Session {
         }
         if let Some(proxy) = &authorization.run {
             command.env(RUN_PROXY_ENV, proxy.url());
+        }
+        if let Some(state) = stable_state {
+            command.env("XDG_STATE_HOME", state);
         }
         let mut process = command
             .env("DAGGER_NO_NAG", "1")
@@ -305,14 +336,55 @@ impl Session {
         ))
     }
 
+    async fn import_source(
+        &self,
+        job: &Job,
+        worker: &Worker,
+        excludes: &[String],
+        fields: &'static str,
+        settings: &SourceSettings<'_>,
+    ) -> Result<(ImportedSource, bool)> {
+        if let Some(cache) = settings.files {
+            let client = self.client.clone();
+            let mirror_excludes = excludes.to_vec();
+            match cache
+                .import(
+                    &worker.name,
+                    &job.source,
+                    settings.internal_paths,
+                    job.exclude.clone(),
+                    move |path| async move {
+                        // A digest forces the import to finish while the
+                        // source mirror is still held by this attempt.
+                        client
+                            .import_source(&path, &mirror_excludes, "id digest", true)
+                            .await
+                    },
+                )
+                .await
+            {
+                Ok(Some(imported)) => return Ok((imported, true)),
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "buildpool: source file cache import failed: {}",
+                    self.authorization.redact(format!("{error:#}"))
+                ),
+            }
+        }
+        self.client
+            .import_source(&job.source, excludes, fields, false)
+            .await
+            .map(|imported| (imported, false))
+            .map_err(|error| anyhow::anyhow!(self.authorization.redact(format!("{error:#}"))))
+    }
+
     pub(crate) async fn execute(
         &self,
         job: &Job,
         worker: &Worker,
         slot: u16,
         timing: &mut Timing,
-        internal_paths: &[PathBuf],
-        source_scoped_caches: &HashSet<String>,
+        settings: SourceSettings<'_>,
     ) -> Result<JobResult> {
         let mut excludes = job.exclude.clone();
         excludes.extend([
@@ -320,11 +392,11 @@ impl Session {
             ".buildpool-out".into(),
             "**/.buildpool-export-*".into(),
         ]);
-        excludes.extend(private_files(&job.source, internal_paths)?);
+        excludes.extend(private_files(&job.source, settings.internal_paths)?);
         let fields = if job
             .caches
             .keys()
-            .any(|name| source_scoped_caches.contains(name))
+            .any(|name| settings.scoped_caches.contains(name))
         {
             "id digest"
         } else {
@@ -332,17 +404,11 @@ impl Session {
         };
         let sync = Instant::now();
         let source = self
-            .query(
-                &format!(
-                    "{{ host {{ directory(path: {}, exclude: {}, gitignore: true) {{ {fields} }} }} }}",
-                    json!(job.source.to_str().context("source path must be UTF-8")?),
-                    json!(excludes),
-                ),
-                "/host/directory",
-            )
+            .import_source(job, worker, &excludes, fields, &settings)
             .await;
         timing.source_sync_ms = Some(milliseconds(sync.elapsed()));
-        let source: ImportedSource = source?;
+        let (source, reused_source_path) = source?;
+        timing.source_file_cache = reused_source_path;
         let (mut operations, mut pointer, mut depth) = match &job.container {
             ContainerSource::Image(image) => (
                 format!(
@@ -358,7 +424,7 @@ impl Session {
                 let args = self.build_secret_args().await?;
                 let container = self.query(
                     &format!("{{ host {{ directory(path: {}, exclude: {}) {{ dockerBuild({args}) {{ sync }} }} }} }}",
-                        json!(path.to_str().context("Docker context path must be UTF-8")?), json!(private_files(path, internal_paths)?)),
+                        json!(path.to_str().context("Docker context path must be UTF-8")?), json!(private_files(path, settings.internal_paths)?)),
                     "/host/directory/dockerBuild/sync",
                 ).await;
                 timing.environment_ms = Some(milliseconds(prepare.elapsed()));
@@ -423,7 +489,7 @@ impl Session {
             }
         }
         for (name, path) in &job.caches {
-            let (prefix, identity) = if source_scoped_caches.contains(name) {
+            let (prefix, identity) = if settings.scoped_caches.contains(name) {
                 // Dagger can reuse old mtimes for a restored tree. Keep build
                 // state for other source contents out of this cache volume.
                 let digest = source
