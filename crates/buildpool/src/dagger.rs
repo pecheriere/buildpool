@@ -1,5 +1,6 @@
 use crate::egress::{Egress, JobEgress, RUN_PROXY_ENV};
 use crate::source_files::SourceFiles;
+use crate::storage::TransferAccess;
 use crate::{
     ContainerSource, Job, JobResult, Output, Timing, Worker, isolation, queue::milliseconds,
 };
@@ -13,7 +14,7 @@ use std::{
     collections::HashSet,
     fmt,
     num::NonZeroU16,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -22,7 +23,12 @@ use tokio::{
     process::{Child, Command},
 };
 
-const PRIVATE_FILES: &[&str] = &["**/.git", "**/.env", "**/.env.*", "**/.aws", "**/.ssh"];
+mod paths;
+mod storage;
+
+use paths::private_files;
+pub(crate) use paths::{validate_output_path, validate_paths};
+
 const BUILD_PROXY_SECRET: &str = "buildpool-egress-proxy";
 const PROXY_ENV: &[&str] = &[
     "HTTP_PROXY",
@@ -35,32 +41,6 @@ const PROXY_ENV: &[&str] = &[
     "no_proxy",
 ];
 
-fn private_files(root: &Path, internal_paths: &[PathBuf]) -> Result<Vec<String>> {
-    let mut excludes: Vec<String> = PRIVATE_FILES
-        .iter()
-        .map(|item| (*item).to_owned())
-        .collect();
-    for file in internal_paths {
-        if let Ok(relative) = file.strip_prefix(root) {
-            let relative = relative
-                .to_str()
-                .context("controller state path inside the source must be UTF-8")?;
-            let mut literal = String::new();
-            if relative.starts_with('!') {
-                literal.push('\\');
-            }
-            for character in relative.chars() {
-                if matches!(character, '*' | '?' | '[' | ']' | '\\') {
-                    literal.push('\\');
-                }
-                literal.push(character);
-            }
-            excludes.push(literal);
-        }
-    }
-    Ok(excludes)
-}
-
 pub(crate) struct Session {
     client: SessionClient,
     process: Child,
@@ -72,6 +52,7 @@ pub(crate) struct SourceSettings<'a> {
     pub(crate) scoped_caches: &'a HashSet<String>,
     pub(crate) files: Option<&'a SourceFiles>,
     pub(crate) mirror_worker: &'a str,
+    pub(crate) transfer: Option<&'a TransferAccess<'a>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -486,7 +467,13 @@ impl Session {
             "id"
         };
         let sync = Instant::now();
-        let source = self.import_source(job, &excludes, fields, &settings).await;
+        let source = if let Some(access) = settings.transfer {
+            self.download_source(worker, access, &excludes, fields, timing)
+                .await
+                .map(|source| (source, false))
+        } else {
+            self.import_source(job, &excludes, fields, &settings).await
+        };
         timing.source_sync_ms = Some(milliseconds(sync.elapsed()));
         let (source, reused_source_path) = source?;
         timing.source_file_cache = reused_source_path;
@@ -570,6 +557,9 @@ impl Session {
             }
         }
         for (name, path) in &job.caches {
+            let storage_identity = settings.transfer.map(TransferAccess::cache_identity);
+            let source_identity =
+                storage_identity.map_or_else(|| json!(job.source), |key| json!(["s3", key]));
             let (prefix, identity) = if settings.scoped_caches.contains(name) {
                 // Dagger can reuse old mtimes for a restored tree. Keep build
                 // state for other source contents out of this cache volume.
@@ -580,12 +570,12 @@ impl Session {
                     .context("Dagger returned no digest for the imported source")?;
                 (
                     "buildpool-source",
-                    json!([job.source, worker.platform, name, path, digest]),
+                    json!([source_identity, worker.platform, name, path, digest]),
                 )
             } else {
                 (
                     "buildpool-worktree",
-                    json!([job.source, worker.platform, name]),
+                    json!([source_identity, worker.platform, name]),
                 )
             };
             let digest = Sha256::digest(serde_json::to_vec(&identity)?);
@@ -630,13 +620,21 @@ impl Session {
                 .and_then(|error| error.command_failure(&pointer))
                 .ok_or_else(|| anyhow::anyhow!(self.authorization.redact(format!("{error:#}"))))?,
         };
-        if result.exit_code == 0
-            && let Some(output) = &job.output
-        {
+        if result.exit_code == 0 {
             let export = Instant::now();
-            let outcome = self.export(&result.id, output).await;
-            timing.export_ms = Some(milliseconds(export.elapsed()));
-            outcome.context(OutputExportFailed)?;
+            let outcome = if let Some(output) = &job.output {
+                Some(self.export(&result.id, output).await)
+            } else if let Some(access) = settings.transfer
+                && let Some(output) = access.output
+            {
+                Some(self.upload_output(worker, access, &result.id, output).await)
+            } else {
+                None
+            };
+            if let Some(outcome) = outcome {
+                timing.export_ms = Some(milliseconds(export.elapsed()));
+                outcome.context(OutputExportFailed)?;
+            }
         }
         Ok(JobResult {
             worker: worker.name.clone(),
@@ -664,15 +662,7 @@ impl Session {
             .prefix(".buildpool-export-")
             .tempdir_in(&parent)?;
         let file = stage.path().join("output");
-        let exists: bool = self.query(&format!(
-            "{{ loadContainerFromID(id: {}) {{ exists(path: {}, expectedType: REGULAR_TYPE, doNotFollowSymlinks: true) }} }}",
-            json!(container), json!(source),
-        ), "/loadContainerFromID/exists").await?;
-        ensure!(
-            exists,
-            "output is missing or is not a regular file: {}",
-            output.path.display()
-        );
+        self.require_output(container, &source).await?;
         let _: String = self
             .query(
                 &format!(
@@ -696,6 +686,19 @@ impl Session {
         );
         std::fs::hard_link(&file, &destination)
             .with_context(|| format!("writing new output file {}", destination.display()))?;
+        Ok(())
+    }
+
+    async fn require_output(&self, container: &str, source: &Path) -> Result<()> {
+        let exists: bool = self.query(&format!(
+            "{{ loadContainerFromID(id: {}) {{ exists(path: {}, expectedType: REGULAR_TYPE, doNotFollowSymlinks: true) }} }}",
+            json!(container), json!(source),
+        ), "/loadContainerFromID/exists").await?;
+        ensure!(
+            exists,
+            "output is missing or is not a regular file: {}",
+            source.display()
+        );
         Ok(())
     }
 
@@ -732,54 +735,6 @@ struct ExecResult {
     exit_code: u8,
     stdout: String,
     stderr: String,
-}
-
-pub(crate) fn validate_paths(job: &Job) -> Result<()> {
-    for path in job.caches.values() {
-        ensure!(
-            path.is_absolute()
-                && path.components().count() > 1
-                && !path
-                    .components()
-                    .any(|component| component == Component::ParentDir)
-                && path != Path::new("/workspace"),
-            "invalid cache mount: {}",
-            path.display(),
-        );
-        ensure!(
-            job.caches
-                .values()
-                .filter(|other| other.starts_with(path))
-                .count()
-                == 1,
-            "overlapping cache mount: {}",
-            path.display()
-        );
-    }
-    if let Some(output) = &job.output {
-        ensure!(
-            !output.path.as_os_str().is_empty()
-                && output
-                    .path
-                    .components()
-                    .all(|item| matches!(item, Component::Normal(_))),
-            "output must be a path relative to the source directory",
-        );
-        let source = Path::new("/workspace").join(&output.path);
-        ensure!(
-            job.caches.values().all(|cache| !source.starts_with(cache)),
-            "output cannot be inside a mutable cache mount"
-        );
-        match output.destination.symlink_metadata() {
-            Ok(_) => anyhow::bail!(
-                "output destination already exists: {}",
-                output.destination.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("checking output destination"),
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

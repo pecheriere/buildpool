@@ -10,6 +10,17 @@ source_scoped_caches = ["target"]
 # signing_key = "/var/lib/buildpool/egress.pem"
 # proxy = "http://10.87.0.1:3128"
 
+# Controller-only jobs that read source packs and publish artifacts on S3.
+# [storage]
+# bucket = "example-private-buildpool-ci"
+# region = "us-east-2"
+# profile = "buildpool" # Omit to use the controller's normal AWS credentials.
+# input_prefix = "inputs"
+# output_prefix = "results"
+# [storage.object_cache]
+# prefix = "source-blobs"
+# read_role = "arn:aws:iam::123456789012:role/buildpool-blob-reader"
+
 # A local worker must enforce the same network isolation policy as EC2.
 [[workers]]
 name = "laptop"
