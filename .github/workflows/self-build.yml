@@ -1,0 +1,41 @@
+name: Buildpool self-build
+
+on:
+  pull_request:
+    paths:
+      - '.cargo/**'
+      - '.github/workflows/self-build.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'crates/**'
+      - 'ops/worker/bootstrap.sh'
+      - 'rust-toolchain.toml'
+      - 'tests/buildpool-self-build.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  self-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Install the Rust toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Install nftables if needed
+        run: |
+          if ! command -v nft >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nftables
+          fi
+      - name: Build the candidate CLI
+        run: cargo build --locked --package buildpool-cli --bin buildpool
+      - name: Build and run the CLI through Buildpool
+        run: bash tests/buildpool-self-build.sh "$PWD/target/debug/buildpool"
