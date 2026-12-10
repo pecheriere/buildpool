@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    fmt,
     num::NonZeroU16,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -22,9 +23,12 @@ use tokio::{
     process::{Child, Command},
 };
 
+mod paths;
 mod storage;
 
-const PRIVATE_FILES: &[&str] = &["**/.git", "**/.env", "**/.env.*", "**/.aws", "**/.ssh"];
+use paths::private_files;
+pub(crate) use paths::{validate_output_path, validate_paths};
+
 const BUILD_PROXY_SECRET: &str = "buildpool-egress-proxy";
 const PROXY_ENV: &[&str] = &[
     "HTTP_PROXY",
@@ -37,32 +41,6 @@ const PROXY_ENV: &[&str] = &[
     "no_proxy",
 ];
 
-fn private_files(root: &Path, internal_paths: &[PathBuf]) -> Result<Vec<String>> {
-    let mut excludes: Vec<String> = PRIVATE_FILES
-        .iter()
-        .map(|item| (*item).to_owned())
-        .collect();
-    for file in internal_paths {
-        if let Ok(relative) = file.strip_prefix(root) {
-            let relative = relative
-                .to_str()
-                .context("controller state path inside the source must be UTF-8")?;
-            let mut literal = String::new();
-            if relative.starts_with('!') {
-                literal.push('\\');
-            }
-            for character in relative.chars() {
-                if matches!(character, '*' | '?' | '[' | ']' | '\\') {
-                    literal.push('\\');
-                }
-                literal.push(character);
-            }
-            excludes.push(literal);
-        }
-    }
-    Ok(excludes)
-}
-
 pub(crate) struct Session {
     client: SessionClient,
     process: Child,
@@ -73,6 +51,7 @@ pub(crate) struct SourceSettings<'a> {
     pub(crate) internal_paths: &'a [PathBuf],
     pub(crate) scoped_caches: &'a HashSet<String>,
     pub(crate) files: Option<&'a SourceFiles>,
+    pub(crate) mirror_worker: &'a str,
     pub(crate) transfer: Option<&'a TransferAccess<'a>>,
 }
 
@@ -98,6 +77,59 @@ struct QueryResponse {
 #[derive(serde::Deserialize)]
 struct QueryError {
     message: String,
+    #[serde(default)]
+    path: Vec<Value>,
+    #[serde(default)]
+    extensions: Value,
+}
+
+impl fmt::Debug for QueryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Dagger query error")
+    }
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Dagger query failed: {}", self.message)
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+impl QueryError {
+    fn command_failure(&self, pointer: &str) -> Option<ExecResult> {
+        let (field, path) = self.path.split_last()?;
+        if !matches!(
+            field.as_str(),
+            Some("id" | "exitCode" | "stdout" | "stderr")
+        ) || !pointer
+            .strip_prefix('/')?
+            .split('/')
+            .map(Some)
+            .eq(path.iter().map(Value::as_str))
+            || self.extensions.get("_type")?.as_str()? != "EXEC_ERROR"
+        {
+            return None;
+        }
+        let exit_code = u8::try_from(self.extensions.get("exitCode")?.as_u64()?).ok()?;
+        (exit_code != 0).then(|| ExecResult {
+            id: String::new(),
+            exit_code,
+            stdout: self
+                .extensions
+                .get("stdout")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            stderr: self
+                .extensions
+                .get("stderr")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+        })
+    }
 }
 
 impl SessionClient {
@@ -148,8 +180,8 @@ impl SessionClient {
             .await
             .with_context(|| format!("reading Dagger response ({status})"))?;
         if let Some(errors) = response.errors {
-            if let Some(error) = errors.first() {
-                bail!("Dagger query failed: {}", error.message);
+            if let Some(error) = errors.into_iter().next() {
+                return Err(error.into());
             }
             bail!("Dagger query returned an empty errors list ({status})");
         }
@@ -276,9 +308,38 @@ impl Session {
             .map_err(|error| anyhow::anyhow!(self.authorization.redact(format!("{error:#}"))))
     }
 
-    pub(crate) async fn probe_isolation(&self, worker: &Worker) -> Result<()> {
-        let reply = self.probe(worker, &["sh", "-c", isolation::SCRIPT]).await?;
+    pub(crate) async fn probe_isolation(
+        &self,
+        worker: &Worker,
+        resources: Option<crate::SlotResources>,
+    ) -> Result<()> {
+        let cpus = resources
+            .map(|resources| resources.cpus.to_string())
+            .unwrap_or_default();
+        let reply = self
+            .probe(
+                worker,
+                &["sh", "-c", isolation::SCRIPT, "buildpool-probe", &cpus],
+            )
+            .await?;
         isolation::verify(&reply)
+    }
+
+    pub(crate) async fn verify_slot_profile(
+        &self,
+        slot: u16,
+        resources: crate::SlotResources,
+    ) -> Result<()> {
+        let expected = format!(
+            "buildpool-slot-{slot}-c{}-m{}",
+            resources.cpus, resources.memory_mib
+        );
+        let name: String = self.query("{ engine { name } }", "/engine/name").await?;
+        ensure!(
+            name == expected,
+            "worker engine did not advertise the expected slot, CPU and RAM allocation"
+        );
+        Ok(())
     }
 
     pub(crate) async fn probe_proxy(&self, worker: &Worker, egress: &Egress) -> Result<()> {
@@ -343,7 +404,6 @@ impl Session {
     async fn import_source(
         &self,
         job: &Job,
-        worker: &Worker,
         excludes: &[String],
         fields: &'static str,
         settings: &SourceSettings<'_>,
@@ -353,7 +413,7 @@ impl Session {
             let mirror_excludes = excludes.to_vec();
             match cache
                 .import(
-                    &worker.name,
+                    settings.mirror_worker,
                     &job.source,
                     settings.internal_paths,
                     job.exclude.clone(),
@@ -412,8 +472,7 @@ impl Session {
                 .await
                 .map(|source| (source, false))
         } else {
-            self.import_source(job, worker, &excludes, fields, &settings)
-                .await
+            self.import_source(job, &excludes, fields, &settings).await
         };
         timing.source_sync_ms = Some(milliseconds(sync.elapsed()));
         let (source, reused_source_path) = source?;
@@ -552,9 +611,15 @@ impl Session {
         pointer.push_str("/withExec");
 
         let execution = Instant::now();
-        let result = self.query(&operations, &pointer).await;
+        let result = self.client.query(&operations, &pointer, &Value::Null).await;
         timing.execution_request_ms = Some(milliseconds(execution.elapsed()));
-        let result: ExecResult = result?;
+        let result: ExecResult = match result {
+            Ok(result) => result,
+            Err(error) => error
+                .downcast_ref::<QueryError>()
+                .and_then(|error| error.command_failure(&pointer))
+                .ok_or_else(|| anyhow::anyhow!(self.authorization.redact(format!("{error:#}"))))?,
+        };
         if result.exit_code == 0 {
             let export = Instant::now();
             let outcome = if let Some(output) = &job.output {
@@ -672,110 +737,5 @@ struct ExecResult {
     stderr: String,
 }
 
-pub(crate) fn validate_paths(job: &Job) -> Result<()> {
-    for path in job.caches.values() {
-        ensure!(
-            path.is_absolute()
-                && path.components().count() > 1
-                && !path
-                    .components()
-                    .any(|component| component == Component::ParentDir)
-                && path != Path::new("/workspace"),
-            "invalid cache mount: {}",
-            path.display(),
-        );
-        ensure!(
-            job.caches
-                .values()
-                .filter(|other| other.starts_with(path))
-                .count()
-                == 1,
-            "overlapping cache mount: {}",
-            path.display()
-        );
-    }
-    if let Some(output) = &job.output {
-        validate_output_path(job, &output.path)?;
-        match output.destination.symlink_metadata() {
-            Ok(_) => anyhow::bail!(
-                "output destination already exists: {}",
-                output.destination.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("checking output destination"),
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_output_path(job: &Job, path: &Path) -> Result<()> {
-    ensure!(
-        !path.as_os_str().is_empty()
-            && path
-                .components()
-                .all(|item| matches!(item, Component::Normal(_))),
-        "output must be a path relative to the source directory",
-    );
-    let source = Path::new("/workspace").join(path);
-    ensure!(
-        job.caches.values().all(|cache| !source.starts_with(cache)),
-        "output cannot be inside a mutable cache mount"
-    );
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{Json, Router, response::IntoResponse, routing::post};
-    use reqwest::{
-        StatusCode,
-        header::{HeaderMap, LOCATION},
-    };
-
-    #[tokio::test]
-    async fn session_http_matches_dagger_wire_format_and_keeps_errors() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
-        let app = Router::new().route(
-            "/query",
-            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-                assert_eq!(headers[AUTHORIZATION], "Basic dGVzdC10b2tlbjo=");
-                assert_eq!(body.get("variables"), Some(&Value::Null));
-                match body["query"].as_str().unwrap() {
-                    "{ result }" => Json(json!({"data": {"result": "ok"}})).into_response(),
-                    "{ failed }" => Json(json!({"data": {"failed": null}, "errors": [
-                        {"message": "engine error"}
-                    ]}))
-                    .into_response(),
-                    "{ redirect }" => {
-                        (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, "/other")]).into_response()
-                    }
-                    _ => panic!("unexpected query"),
-                }
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = SessionClient::new(&ConnectParams {
-            port,
-            session_token: "test-token".into(),
-        })
-        .unwrap();
-        let result: String = client
-            .query("{ result }", "/result", &Value::Null)
-            .await
-            .unwrap();
-        assert_eq!(result, "ok");
-        let graphql = client
-            .query::<Value>("{ failed }", "/failed", &Value::Null)
-            .await
-            .unwrap_err();
-        assert_eq!(graphql.to_string(), "Dagger query failed: engine error");
-        let redirect = client
-            .query::<Value>("{ redirect }", "/redirect", &Value::Null)
-            .await
-            .unwrap_err();
-        assert!(redirect.to_string().contains("unexpected redirect"));
-        server.abort();
-    }
-}
+mod tests;

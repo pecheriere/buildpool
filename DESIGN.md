@@ -30,6 +30,19 @@ default-deny and the Foreman client can deploy together.
 
 Direct mode uses OS locks in one shared state directory across invocations. A job normally reserves one slot at a time as it checks readiness. If a short deadline would prevent sequential admission attempts, it checks alternate workers concurrently. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
 
+Linux EC2 profiles can dedicate one Dagger engine to each leased slot. The
+worker verifies the engine's cgroup limits before offering it. The controller
+routes the lease to that engine and checks the job's effective CPU affinity at
+admission. The engine and its child processes share one CPU and RAM allocation.
+The initial policy uses fixed CPU sets and a hard memory ceiling. CPU borrowing
+can be added at the worker by adjusting CPU bandwidth as leases change.
+
+The scheduler still accounts for the physical host as one worker, so an idle
+stop or fleet scale-in waits for all slots. Each slot has its own Dagger volume
+and stable source mirror identity. Private writable caches keep their existing
+source and worktree scope within an engine. The controller and submission API
+are shared by Foreman and CI.
+
 **[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records jobs already in progress as interrupted. Keep the controller reachable independently of any worker pool that can scale to zero.
 
 For a distributed worker protocol, have workers enforce local slot limits, renew leased jobs, and drain on shutdown. Give each lease an attempt ID so a lost worker's late completion cannot overwrite a newer attempt. On lost capacity, retry only when the caller declared the job retryable.
