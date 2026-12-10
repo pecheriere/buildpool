@@ -11,9 +11,11 @@ mod worker_state;
 pub use client::Client;
 #[cfg(feature = "engine")]
 pub(crate) use database::Database;
+#[cfg(feature = "engine")]
+pub(crate) use protocol::StoredSubmission;
 pub use protocol::{
     ControllerCapacity, ControllerConfig, JobAttemptTimings, JobEvent, JobTimings, JobView,
-    Submission,
+    StorageFormat, StorageJob, StorageOutput, StorageSource, StorageSubmission, Submission,
 };
 #[cfg(feature = "engine")]
 pub use server::{ServeOptions, serve};

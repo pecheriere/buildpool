@@ -1,4 +1,4 @@
-use super::{ControllerConfig, JobEvent, JobTimings, JobView, Submission};
+use super::{ControllerConfig, JobEvent, JobTimings, JobView, StoredSubmission};
 use crate::{
     Attempt, Config, JobResult,
     queue::{Request, now_ms},
@@ -21,7 +21,7 @@ mod timings_tests;
 
 pub(crate) struct Claimed {
     pub id: i64,
-    pub job: Submission,
+    pub job: StoredSubmission,
     pub request: Request,
 }
 
@@ -365,7 +365,7 @@ impl Database {
         })
     }
 
-    pub(crate) fn enqueue(&self, spec: &Submission, request: &Request) -> Result<JobView> {
+    pub(crate) fn enqueue(&self, spec: &StoredSubmission, request: &Request) -> Result<JobView> {
         let view = self.transaction(|tx| {
             tx.execute(
                 "INSERT INTO jobs(status,config_version,submitted_ms,spec,request) SELECT 'queued',version,?1,?2,?3 FROM config WHERE id=1",
@@ -666,7 +666,7 @@ slots = 1"#;
         let path = dir.path().join("controller.sqlite");
         let db = Database::open(&path, CONFIG).unwrap();
         assert!(Database::open(&path, CONFIG).is_err());
-        let spec = Submission {
+        let spec = StoredSubmission {
             job: Job {
                 source: dir.path().into(),
                 container: ContainerSource::Image("alpine".into()),
@@ -682,6 +682,7 @@ slots = 1"#;
                 },
             },
             options: Default::default(),
+            storage: None,
         };
         let req = Request {
             platform: "linux/amd64".into(),
@@ -706,7 +707,7 @@ slots = 1"#;
     fn a_stored_job_that_no_longer_parses_fails_and_the_scheduler_goes_on() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
-        let spec = Submission {
+        let spec = StoredSubmission {
             job: Job {
                 source: dir.path().into(),
                 container: ContainerSource::Image("alpine".into()),
@@ -722,6 +723,7 @@ slots = 1"#;
                 },
             },
             options: Default::default(),
+            storage: None,
         };
         let req = Request {
             platform: "linux/amd64".into(),
@@ -757,7 +759,7 @@ slots = 1"#;
     fn pending_skips_a_stored_job_that_no_longer_parses() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("controller.sqlite"), CONFIG).unwrap();
-        let spec = Submission {
+        let spec = StoredSubmission {
             job: Job {
                 source: dir.path().into(),
                 container: ContainerSource::Image("alpine".into()),
@@ -773,6 +775,7 @@ slots = 1"#;
                 },
             },
             options: Default::default(),
+            storage: None,
         };
         let req = Request {
             platform: "linux/amd64".into(),

@@ -5,6 +5,7 @@ use crate::fleet::{self, Candidate, Target};
 use crate::queue::{Request, Ticket, milliseconds, now_ms};
 use crate::slots::{Slot, Slots};
 use crate::source_files::SourceFiles;
+use crate::storage::{self, Storage, Transfer};
 use crate::{
     Attempt, AwsConfig, Config, ContainerSource, Job, JobResult, Market, Network, Outcome,
     Provider, RunOptions, Stats, Timing, Worker, controller, history,
@@ -33,6 +34,7 @@ pub struct Pool {
     egress: Option<Egress>,
     slots: Slots,
     source_files: Option<SourceFiles>,
+    storage: Option<Storage>,
     dagger: PathBuf,
     aws: OnceCell<Aws>,
 }
@@ -55,6 +57,7 @@ impl Pool {
             egress: None,
             slots: Slots::open(state)?,
             source_files: None,
+            storage: None,
             dagger,
             aws: OnceCell::new(),
         })
@@ -79,6 +82,11 @@ impl Pool {
     ) -> Result<Self> {
         let config = Config::parse_file(contents)?;
         let egress = config.egress.map(Egress::load).transpose()?;
+        let storage = config.storage.map(Storage::new).transpose()?;
+        ensure!(
+            storage.is_none() || egress.is_some(),
+            "controller storage requires an egress signing key"
+        );
         if let Some(signer) = &egress {
             signer.ensure_key_outside(workspace_root)?;
         }
@@ -98,6 +106,7 @@ impl Pool {
             egress,
             slots: Slots::Sqlite(database),
             source_files,
+            storage,
             dagger,
             aws: OnceCell::new(),
         })
@@ -213,13 +222,47 @@ impl Pool {
         }
     }
 
+    pub(crate) fn storage_transfer<'a>(
+        &'a self,
+        source: &'a controller::StorageSource,
+        output: Option<&'a controller::StorageOutput>,
+        options: &RunOptions,
+    ) -> Result<Transfer<'a>> {
+        let storage = self
+            .storage
+            .as_ref()
+            .context("controller storage is not configured")?;
+        ensure!(
+            options.timeout <= storage::MAX_TIMEOUT,
+            "storage jobs can run for at most one hour"
+        );
+        ensure!(
+            options.spot_retries.is_none(),
+            "storage jobs require a single attempt"
+        );
+        let platform = options
+            .platform
+            .as_deref()
+            .unwrap_or(&self.config.default_platform);
+        ensure!(
+            matches!(platform, "linux/amd64" | "linux/arm64"),
+            "storage jobs require a Linux AMD64 or ARM64 worker"
+        );
+        storage.validate(source, output)?;
+        Ok(Transfer {
+            storage,
+            source,
+            output,
+        })
+    }
+
     pub async fn run(&self, mut job: Job, options: RunOptions) -> Result<JobResult> {
         self.prepare(&mut job, &options)?;
         let Slots::Files(dir) = &self.slots else {
             bail!("use the controller to submit a managed job")
         };
         let ticket = Ticket::new(dir, self.request(&options))?;
-        self.run_ticket(job, options, &ticket, &CancellationToken::new())
+        self.run_ticket(job, options, &ticket, &CancellationToken::new(), None)
             .await
     }
 
@@ -229,6 +272,7 @@ impl Pool {
         options: RunOptions,
         ticket: &Ticket,
         cancel: &CancellationToken,
+        transfer: Option<Transfer<'_>>,
     ) -> Result<JobResult> {
         let internal_paths = match &self.slots {
             Slots::Files(_) => Vec::new(),
@@ -278,7 +322,7 @@ impl Pool {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(anyhow::anyhow!("job cancelled while waiting for a slot")),
-                    outcome = self.acquire(&job, ticket, number, wait, options.timeout) => outcome,
+                    outcome = self.acquire(&job, ticket, number, wait, options.timeout, transfer.is_some()) => outcome,
                 }
             };
             report.timing.queue_ms = prior_queue_ms.saturating_add(milliseconds(started.elapsed()));
@@ -320,17 +364,26 @@ impl Pool {
                     _ = cancel.cancelled() => None,
                     outcome = timeout(
                         options.timeout,
-                        session.execute(
-                            &job,
-                            &slot.worker,
-                            slot.number,
-                            &mut report.timing,
-                            SourceSettings {
-                                internal_paths: &internal_paths,
-                                scoped_caches: &self.config.source_scoped_caches,
-                                files: self.source_files.as_ref(),
-                            },
-                        ),
+                        async {
+                            let access = if let Some(transfer) = &transfer {
+                                let signer = self.egress.as_ref().context("storage egress signer missing")?;
+                                Some(transfer.authorize(signer, &ticket.id, number, options.timeout)?)
+                            } else {
+                                None
+                            };
+                            session.execute(
+                                &job,
+                                &slot.worker,
+                                slot.number,
+                                &mut report.timing,
+                                SourceSettings {
+                                    internal_paths: &internal_paths,
+                                    scoped_caches: &self.config.source_scoped_caches,
+                                    files: self.source_files.as_ref(),
+                                    transfer: access.as_ref(),
+                                },
+                            ).await
+                        },
                     ) => Some(outcome),
                 },
                 Err(error) => Some(Ok(Err(error))),
@@ -442,6 +495,7 @@ impl Pool {
         attempt: u16,
         wait: Duration,
         job_timeout: Duration,
+        storage: bool,
     ) -> Result<Connected> {
         let request = &ticket.request;
         let spot_first = self
@@ -544,7 +598,7 @@ impl Pool {
                                     job,
                                     &ticket.id,
                                     attempt,
-                                    job_timeout,
+                                    (job_timeout, storage),
                                 ),
                             )
                             .await
@@ -616,7 +670,7 @@ impl Pool {
         job: &Job,
         job_id: &str,
         attempt: u16,
-        job_timeout: Duration,
+        (job_timeout, storage): (Duration, bool),
     ) -> Result<Connected> {
         let start = Instant::now();
         let connection_timeout = if target.is_some() {
@@ -649,7 +703,7 @@ impl Pool {
                     || Ok(JobEgress::default()),
                     |egress| egress.issue(&job.network, job_id, attempt, job_timeout),
                 )?;
-                let verify_proxy = authorization.needs_proxy();
+                let verify_proxy = storage || authorization.needs_proxy();
                 let session_start = Instant::now();
                 let session = Session::open(
                     &self.dagger,
