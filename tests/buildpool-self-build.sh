@@ -10,7 +10,14 @@ candidate=$(realpath -- "$1")
 repository=$(git rev-parse --show-toplevel)
 engine_image=$(awk -F"'" '/^ENGINE_IMAGE=/ {print $2}' "$repository/ops/worker/bootstrap.sh")
 [[ "$engine_image" =~ ^registry\.dagger\.io/engine:v[0-9.]+@sha256:[0-9a-f]{64}$ ]]
-rust_image=rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
+rust_version=1.99.1
+rust_image="rust:$rust_version-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c"
+toolchain=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["toolchain"]["channel"])' \
+    "$repository/rust-toolchain.toml")
+if [[ "$rust_version" != "$toolchain" && "$rust_version" != "$toolchain".* ]]; then
+    printf 'Pinned worker toolchain %s does not match rust-toolchain.toml (%s).\n' "$rust_version" "$toolchain" >&2
+    exit 2
+fi
 expected_version=$("$candidate" --version)
 root=$(mktemp -d "${RUNNER_TEMP:-/tmp}/buildpool-self-build.XXXXXX")
 namespace="${root##*/}-namespace"
@@ -43,6 +50,7 @@ git -C "$repository" archive HEAD | tar -xf - -C "$source_dir"
 (
     cd "$source_dir"
     cargo vendor --locked vendor >>.cargo/config.toml
+    tar -czf buildpool-ci-vendor.tar.gz vendor
 )
 
 docker run -d --name "$namespace" --publish 127.0.0.1::1234 \
@@ -97,8 +105,10 @@ done
 
 rebuilt="$root/rebuilt-buildpool"
 "$candidate" run --source "$source_dir" --image "$rust_image" --fresh --timings \
-    --timeout-seconds 1200 --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_INCREMENTAL=0 \
+    --timeout-seconds 1200 --exclude vendor --env "RUSTUP_TOOLCHAIN=$rust_version" \
+    --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_INCREMENTAL=0 \
     --output rebuilt-buildpool --out "$rebuilt" -- sh -ec '
+        tar -xzf buildpool-ci-vendor.tar.gz
         cargo build --locked --offline --package buildpool-cli --bin buildpool
         cp target/debug/buildpool rebuilt-buildpool
     '
