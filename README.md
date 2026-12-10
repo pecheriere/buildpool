@@ -179,26 +179,40 @@ CLI archives include both license texts.
 A release ships the `buildpool` executable for Apple Silicon macOS and for x86-64
 and arm64 Linux. The same executable runs the controller with `buildpool serve`.
 
-Set the workspace version in `Cargo.toml` and update `Cargo.lock` in a PR. Once it
-merges, an agent on the maintainer's Mac can run `scripts/cut-release X.Y.Z` from
-a clean checkout at the tip of `origin/main`. The script uses the configured SSH
-signing key and GitHub credentials to sign and push the matching tag. A manual
-run of the Release Buildpool workflow on `main` exercises the build matrix without
-publishing.
+Set the workspace version in `Cargo.toml` and update `Cargo.lock` in a PR. After
+it merges, request Warden approval for the exact version and merged commit on
+`main`. Once the maintainer approves on the phone, ask Warden to sign and create
+the tag.
+
+```sh
+release_tag=vX.Y.Z
+release_commit=FULL_MERGED_COMMIT_SHA
+warden request release pecheriere/buildpool "$release_tag" --commit "$release_commit" \
+  --goal "[Buildpool release] Publish Buildpool $release_tag"
+warden release tag pecheriere/buildpool "$release_tag"
+```
+
+Buildpool uses the shared Warden release GitHub App and a dedicated tag signing
+key. The release workflow and Homebrew tap each trust that key's public half.
+Warden's grant covers tag creation. GitHub Actions handles publishing. A manual
+run of the Release Buildpool workflow on `main` exercises the build matrix.
+[Warden release App setup](https://github.com/pecheriere/warden/blob/main/docs/github-app.md#the-release-app)
 
 GitHub builds and smoke-tests every archive, attests the files and SHA-256
 manifest, and publishes the signed tag as a release. The Homebrew tap checks
 published releases on its hourly schedule and runs install tests before merging
 the formula update. Check the release workflow and the tap's
 [`bump` workflow](https://github.com/pecheriere/homebrew-tap/actions/workflows/bump.yml)
-before reporting the release as available via Brew. The tap can also run its
-bump immediately through the Actions UI or GitHub CLI.
+before reporting the release as available via Brew.
 
-On a Mac enrolled with [Warden](https://github.com/pecheriere/warden),
-run `scripts/cut-release X.Y.Z --homebrew` to wait for GitHub publication
-and start the tap update in the same command. Warden requests approval if
-the Mac needs a tap grant with `actions:write`. To retry the tap handoff
-for an already-published release, run `scripts/notify-homebrew vX.Y.Z`.
+To start the tap update immediately after publication, run the notifier with a
+Warden-authenticated GitHub token. It requests `actions:write` for the tap if
+needed.
+
+```sh
+token=$(warden github token --repo pecheriere/buildpool) && [ -n "$token" ] && \
+  GH_TOKEN="$token" scripts/notify-homebrew vX.Y.Z
+```
 
 After the tap update merges, install with `brew install pecheriere/tap/buildpool`
 or update an existing install with `brew upgrade pecheriere/tap/buildpool`.
