@@ -49,8 +49,13 @@ git -C "$repository" archive HEAD | tar -xf - -C "$source_dir"
 # Stage locked dependencies before the worker job. The job itself builds offline.
 (
     cd "$source_dir"
+    if [[ -e vendor || -L vendor || -e buildpool-ci-vendor.tar.gz || -L buildpool-ci-vendor.tar.gz ]]; then
+        printf '%s\n' 'The checkout already uses the self-build staging paths.' >&2
+        exit 1
+    fi
     cargo vendor --locked vendor >>.cargo/config.toml
     tar -czf buildpool-ci-vendor.tar.gz vendor
+    mv vendor "$root/vendor"
 )
 
 docker run -d --name "$namespace" --publish 127.0.0.1::1234 \
@@ -105,7 +110,7 @@ done
 
 rebuilt="$root/rebuilt-buildpool"
 "$candidate" run --source "$source_dir" --image "$rust_image" --fresh --timings \
-    --timeout-seconds 1200 --exclude vendor --env "RUSTUP_TOOLCHAIN=$rust_version" \
+    --timeout-seconds 1200 --env "RUSTUP_TOOLCHAIN=$rust_version" \
     --env CARGO_PROFILE_DEV_DEBUG=0 --env CARGO_INCREMENTAL=0 \
     --output rebuilt-buildpool --out "$rebuilt" -- sh -ec '
         tar -xzf buildpool-ci-vendor.tar.gz
