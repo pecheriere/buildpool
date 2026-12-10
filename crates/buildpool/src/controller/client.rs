@@ -111,6 +111,11 @@ impl Client {
             .await
     }
 
+    pub async fn storage_result(&self, id: i64) -> Result<super::StorageResult> {
+        self.request(Method::GET, &format!("/v1/jobs/{id}/result"), None::<&()>)
+            .await
+    }
+
     pub async fn attempts(&self, id: i64) -> Result<Vec<Attempt>> {
         self.request(Method::GET, &format!("/v1/jobs/{id}/attempts"), None::<&()>)
             .await

@@ -216,6 +216,18 @@ impl Pool {
         }
     }
 
+    pub(crate) fn apply_queue_policy(&self, options: &mut RunOptions) {
+        if options.spot_retries.is_some()
+            && let Some(seconds) = self
+                .config
+                .aws
+                .as_ref()
+                .and_then(|aws| aws.spot_queue_seconds)
+        {
+            options.wait_for_slot = Duration::from_secs(u64::from(seconds.get()));
+        }
+    }
+
     pub(crate) fn storage_transfer<'a>(
         &'a self,
         source: &'a controller::StorageSource,
@@ -230,10 +242,14 @@ impl Pool {
             options.timeout <= storage::MAX_TIMEOUT,
             "storage jobs can run for at most one hour"
         );
-        ensure!(
-            options.spot_retries.is_none(),
-            "storage jobs require a single attempt"
-        );
+        let attempt_scoped_output = options.spot_retries.is_some();
+        if attempt_scoped_output && let Some(output) = output {
+            const MAX_SUFFIX: usize = ".job-9223372036854775807.attempt-256".len();
+            ensure!(
+                output.key.len() <= 1024 - MAX_SUFFIX,
+                "storage output key is too long for a Spot attempt suffix"
+            );
+        }
         let platform = options
             .platform
             .as_deref()
@@ -247,10 +263,12 @@ impl Pool {
             storage,
             source,
             output,
+            attempt_scoped_output,
         })
     }
 
-    pub async fn run(&self, mut job: Job, options: RunOptions) -> Result<JobResult> {
+    pub async fn run(&self, mut job: Job, mut options: RunOptions) -> Result<JobResult> {
+        self.apply_queue_policy(&mut options);
         self.prepare(&mut job, &options)?;
         let Slots::Files(dir) = &self.slots else {
             bail!("use the controller to submit a managed job")
@@ -258,6 +276,7 @@ impl Pool {
         let ticket = Ticket::new(dir, self.request(&options))?;
         self.run_ticket(job, options, &ticket, &CancellationToken::new(), None)
             .await
+            .map(|result| result.command)
     }
 
     pub(crate) async fn run_ticket(
@@ -267,7 +286,7 @@ impl Pool {
         ticket: &Ticket,
         cancel: &CancellationToken,
         transfer: Option<Transfer<'_>>,
-    ) -> Result<JobResult> {
+    ) -> Result<controller::StorageResult> {
         let internal_paths = match &self.slots {
             Slots::Files(_) => Vec::new(),
             Slots::Sqlite(database) => database.internal_paths(),
@@ -413,7 +432,14 @@ impl Pool {
                     result.attempts = number;
                     result.timing = report.timing.clone();
                     self.record(ticket, report, started, prior_queue_ms);
-                    return Ok(result);
+                    let storage_output_key = transfer
+                        .as_ref()
+                        .filter(|_| result.exit_code == 0)
+                        .and_then(|transfer| transfer.output_key(&ticket.id, number));
+                    return Ok(controller::StorageResult {
+                        command: result,
+                        storage_output_key,
+                    });
                 }
                 Err(error) => {
                     report.outcome = Outcome::Timeout;

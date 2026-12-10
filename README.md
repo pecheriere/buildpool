@@ -125,6 +125,10 @@ For a small Spot pilot, create a dedicated Auto Scaling group (ASG) with instanc
 
 `--spot-retries N` opts a restartable command into Spot, including when `N` is zero. With a compatible Spot fleet configured, Buildpool tries ready Spot slots first. An AWS job waits for Spot up to its `--wait-seconds` deadline unless an On-Demand fleet sets `fallback_after_seconds` and that much time has elapsed since submission. That fleet can then serve the job or scale out within its limit. Standalone and static AWS workers do not participate in timed fallback. A compatible Mac worker remains eligible when the job permits it. Without a compatible Spot fleet, an opted-in job can use ordinary compatible workers. Jobs without Spot opt-in continue to use ordinary workers and never claim Spot.
 
+Set `aws.spot_queue_seconds` to have Buildpool set the queue budget for Spot-eligible jobs. It overrides the submitted queue budget and leaves the command timeout independent. Set the queue budget above `fallback_after_seconds` to allow time to start fallback capacity.
+
+For storage jobs that opt into Spot, each attempt uploads to an immutable key with a job and attempt suffix. The terminal result reports the winning object as `storage_output_key`. Consumers should fetch that key after success. Storage jobs without Spot opt-in retain the requested output key.
+
 For notice delivery, target a dedicated standard SQS queue with a regional EventBridge rule using the following event pattern. Send the full event so Buildpool can read `detail.instance-id`.
 
 ```json
@@ -194,7 +198,7 @@ Submit to `POST /v1/storage-jobs` or use `Client::submit_storage`. Use the same 
 
 For `git-objects`, `scripts/stage-storage-source.py` prepares a pack of the commit and its trees at `trees.pack` and the unique raw Git blobs in `blobs/`. Upload the blobs under the configured blob prefix as `<generation>/<object-id>` and upload the tree pack under the requested input key. The producer can list the generation prefix and upload missing blobs with conditional writes. Submit after all objects are available. The controller must be allowed to assume `storage.object_cache.read_role`. Give that role read access to the blob prefix. The temporary role session and the worker's private cache are scoped to the same generation. The worker verifies downloaded blobs with Git. Attempts report source download bytes and blob hits and misses.
 
-Omit `format` and `generation` to submit a self-contained pack with the commit, trees, and blobs. Packs may be up to 100 MiB. Checked-out files may total up to 512 MiB, with at most 100,000 tree entries. The optional output may be up to 1 GiB. Use a unique output key per run and read it after the job reports success. Buildpool uses an encrypted, conditional PUT so an existing result is preserved. Storage jobs have a one-hour execution limit and run as single attempts.
+Omit `format` and `generation` to submit a self-contained pack with the commit, trees, and blobs. Packs may be up to 100 MiB. Checked-out files may total up to 512 MiB, with at most 100,000 tree entries. The optional output may be up to 1 GiB. Use a unique output key per run. After success, read the published key from the result or the Rust client's `storage_result` method. Buildpool uses an encrypted, conditional PUT. Storage jobs have a one-hour execution limit per attempt.
 
 Give per-run inputs and outputs an expiration longer than your queue, execution, and result retrieval window. Rotate the blob generation periodically and retain its objects past the last time you submit jobs against that generation. Configure lifecycle rules for each prefix and abort incomplete multipart uploads. With bucket versioning, expire noncurrent versions as well. [S3 lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
 

@@ -623,17 +623,26 @@ impl Session {
         if result.exit_code == 0 {
             let export = Instant::now();
             let outcome = if let Some(output) = &job.output {
-                Some(self.export(&result.id, output).await)
+                Some(
+                    self.export(&result.id, output)
+                        .await
+                        .context(OutputExportFailed),
+                )
             } else if let Some(access) = settings.transfer
-                && let Some(output) = access.output
+                && let Some(output) = access.output.as_ref()
             {
-                Some(self.upload_output(worker, access, &result.id, output).await)
+                let upload = self.upload_output(worker, access, &result.id, output).await;
+                Some(if access.attempt_scoped_output {
+                    upload
+                } else {
+                    upload.context(OutputExportFailed)
+                })
             } else {
                 None
             };
             if let Some(outcome) = outcome {
                 timing.export_ms = Some(milliseconds(export.elapsed()));
-                outcome.context(OutputExportFailed)?;
+                outcome?;
             }
         }
         Ok(JobResult {
