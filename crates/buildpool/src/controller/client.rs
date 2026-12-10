@@ -1,4 +1,6 @@
-use super::{ControllerCapacity, ControllerConfig, JobTimings, JobView, Submission};
+use super::{
+    ControllerCapacity, ControllerConfig, JobTimings, JobView, StorageSubmission, Submission,
+};
 use crate::{Attempt, JobResult, Stats};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Method, Url};
@@ -79,6 +81,11 @@ impl Client {
 
     pub async fn submit(&self, job: &Submission) -> Result<JobView> {
         self.request(Method::POST, "/v1/jobs", Some(job)).await
+    }
+
+    pub async fn submit_storage(&self, job: &StorageSubmission) -> Result<JobView> {
+        self.request(Method::POST, "/v1/storage-jobs", Some(job))
+            .await
     }
 
     pub async fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<JobView>> {

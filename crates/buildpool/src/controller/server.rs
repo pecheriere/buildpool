@@ -127,6 +127,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
 fn router(state: App) -> Router {
     Router::new()
         .route("/v1/jobs", get(list_jobs).post(submit))
+        .route("/v1/storage-jobs", axum::routing::post(submit_storage))
         .route("/v1/jobs/{id}", get(get_job).delete(cancel))
         .route("/v1/jobs/{id}/result", get(get_result))
         .route("/v1/jobs/{id}/events", get(events))
@@ -213,7 +214,7 @@ fn scoped(root: &FsPath, path: &FsPath) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn prepare(state: &StateData, pool: &Pool, submission: &mut Submission) -> Result<()> {
+fn prepare(state: &StateData, pool: &Pool, submission: &mut super::StoredSubmission) -> Result<()> {
     submission.job.source = scoped(&state.root, &submission.job.source)?;
     if let ContainerSource::DockerContext(path) = &mut submission.job.container {
         *path = scoped(&state.root, path)?;
@@ -239,16 +240,64 @@ fn prepare(state: &StateData, pool: &Pool, submission: &mut Submission) -> Resul
             "output destination is reserved for controller state"
         );
     }
-    pool.prepare(&mut submission.job, &submission.options)
+    pool.prepare(&mut submission.job, &submission.options)?;
+    if let Some(storage) = &submission.storage {
+        pool.storage_transfer(
+            &storage.source,
+            storage.output.as_ref(),
+            &submission.options,
+        )?;
+        if let Some(output) = &storage.output {
+            crate::dagger::validate_output_path(&submission.job, &output.path)?;
+        }
+    }
+    Ok(())
 }
 
 async fn submit(
     State(state): State<App>,
     body: Result<Json<Submission>, JsonRejection>,
 ) -> ApiResult<(StatusCode, Json<JobView>)> {
-    let Json(mut spec) = body.map_err(rejected)?;
+    let Json(spec) = body.map_err(rejected)?;
+    enqueue(&state, spec.into()).await
+}
+
+async fn submit_storage(
+    State(state): State<App>,
+    body: Result<Json<super::StorageSubmission>, JsonRejection>,
+) -> ApiResult<(StatusCode, Json<JobView>)> {
+    let Json(spec) = body.map_err(rejected)?;
+    let job = spec.job;
+    enqueue(
+        &state,
+        super::StoredSubmission {
+            job: crate::Job {
+                source: state.root.clone(),
+                container: job.container,
+                argv: job.argv,
+                env: job.env,
+                exclude: job.exclude,
+                caches: job.caches,
+                output: None,
+                fresh: job.fresh,
+                network: job.network,
+            },
+            options: spec.options,
+            storage: Some(super::protocol::StoredStorage {
+                source: job.source,
+                output: job.output,
+            }),
+        },
+    )
+    .await
+}
+
+async fn enqueue(
+    state: &StateData,
+    mut spec: super::StoredSubmission,
+) -> ApiResult<(StatusCode, Json<JobView>)> {
     let pool = state.pool.read().await;
-    prepare(&state, &pool, &mut spec).map_err(invalid)?;
+    prepare(state, &pool, &mut spec).map_err(invalid)?;
     let request = pool.request(&spec.options);
     let job = state.database.enqueue(&spec, &request)?;
     Ok((StatusCode::ACCEPTED, Json(job)))
@@ -490,14 +539,21 @@ async fn execute(state: App, mut claim: Claimed, cancel: CancellationToken) -> R
     if current.status == "cancelling" {
         cancel.cancel();
     }
-    let outcome = match prepare(&state, &pool, &mut claim.job) {
-        Ok(()) => {
-            let ticket = Ticket::managed(state.database.clone(), claim.id, claim.request);
-            pool.run_ticket(claim.job.job, claim.job.options, &ticket, &cancel)
-                .await
-        }
-        Err(error) => Err(error),
-    };
+    let outcome = async {
+        prepare(&state, &pool, &mut claim.job)?;
+        let transfer = claim
+            .job
+            .storage
+            .as_ref()
+            .map(|storage| {
+                pool.storage_transfer(&storage.source, storage.output.as_ref(), &claim.job.options)
+            })
+            .transpose()?;
+        let ticket = Ticket::managed(state.database.clone(), claim.id, claim.request);
+        pool.run_ticket(claim.job.job, claim.job.options, &ticket, &cancel, transfer)
+            .await
+    }
+    .await;
     let finished = state
         .database
         .finish(claim.id, outcome, state.shutdown.is_cancelled());
@@ -528,6 +584,7 @@ async fn reconcile(state: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod storage;
 
     const CONFIG: &str = r#"default_platform = "linux/amd64"
 [[workers]]
@@ -538,9 +595,13 @@ slots = 1"#;
     const TOKEN: &str = "test-token-with-enough-characters";
 
     fn test_state(root: &FsPath) -> App {
+        test_state_with_config(root, CONFIG)
+    }
+
+    fn test_state_with_config(root: &FsPath, config: &str) -> App {
         let root = root.canonicalize().unwrap();
-        let database = Database::open(&root.join("controller.sqlite"), CONFIG).unwrap();
-        let pool = Pool::managed(CONFIG, database.clone(), PathBuf::from("dagger"), &root).unwrap();
+        let database = Database::open(&root.join("controller.sqlite"), config).unwrap();
+        let pool = Pool::managed(config, database.clone(), PathBuf::from("dagger"), &root).unwrap();
         let max_in_flight = database
             .max_in_flight()
             .unwrap()

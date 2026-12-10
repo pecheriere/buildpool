@@ -61,6 +61,34 @@ pub(crate) struct FileSettings {
     pub(crate) egress: Option<EgressSettings>,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) source_file_cache: bool,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) storage: Option<StorageSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StorageSettings {
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) bucket: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) region: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) profile: Option<String>,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) input_prefix: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) output_prefix: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) object_cache: Option<ObjectCacheSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObjectCacheSettings {
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) prefix: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) read_role: String,
 }
 
 fn egress_proxy() -> String {
@@ -168,6 +196,11 @@ impl Config {
             .transpose()
             .context("parsing source_file_cache")?
             .unwrap_or_default();
+        let storage = table
+            .remove("storage")
+            .map(toml::Value::try_into)
+            .transpose()
+            .context("parsing Buildpool storage settings")?;
         let config: Self = toml::Value::Table(table)
             .try_into()
             .context("parsing Buildpool configuration")?;
@@ -176,6 +209,7 @@ impl Config {
             pool: config,
             egress,
             source_file_cache,
+            storage,
         })
     }
 

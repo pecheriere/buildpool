@@ -136,13 +136,40 @@ A named writable cache is keyed by the canonical source path and Linux platform.
 
 Set `source_scoped_caches = ["target"]` at the top level of the pool configuration to give the cache named `target` a separate volume for each imported source tree and mount path. This prevents timestamp-based build tools such as Cargo from reusing artifacts for different input bytes when Dagger serves a restored tree with older file timestamps. An exact return to a previous tree can reuse its own artifacts if the worker still has them. Each distinct tree can create another volume on the worker. Keep content-keyed caches such as `sccache` and package downloads shared across edits by leaving their names out of the list. `--fresh` controls command replay and still lets the command use its mounted caches.
 
-A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes. Source uploads from other submitting machines are follow-on work.
+A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes.
 
 ## CI integration
 
 Submit a checkout using the CLI or the Rust controller client. Start the controller on a machine that can read the checkout. Define the job's toolchain in a Dockerfile and cache dependencies in worktree-scoped writable volumes. See [Build, test, and CI integration](DESIGN.md#build-test-and-ci-integration).
 
 For Foreman installations that mount Cargo's target directory as the cache named `target`, include `source_scoped_caches = ["target"]` in the controller's active configuration. Drain the queue and let active jobs finish before restarting an existing controller with the updated binary. Then add the setting to its current config and apply it with `buildpool config apply`. Slot, check, and CI submissions can keep their existing cache names.
+
+### Private S3 source and outputs
+
+Set `[storage]` and `[egress]` in the controller configuration. The controller role needs `s3:GetObject` on the input prefix and `s3:PutObject` on the output prefix. Use a private bucket in the configured AWS region. The controller signs individual requests. A trusted helper on the selected Linux worker downloads the source and uploads the output directly over the worker's signed egress proxy. The job command has its own network policy.
+
+Submit to `POST /v1/storage-jobs` or use `Client::submit_storage`. Use the same command fields as a local submission, with these source and output fields inside `job`:
+
+```json
+{
+  "source": {
+    "key": "inputs/<run-id>.pack",
+    "revision": "<40-character Git SHA-1>",
+    "format": "git-objects",
+    "generation": "2026-week-49"
+  },
+  "output": {
+    "path": "nextest.tar.zst",
+    "key": "results/<run-id>.tar.zst"
+  }
+}
+```
+
+For `git-objects`, `scripts/stage-storage-source.py` prepares a pack of the commit and its trees at `trees.pack` and the unique raw Git blobs in `blobs/`. Upload the blobs under the configured blob prefix as `<generation>/<object-id>` and upload the tree pack under the requested input key. The producer can list the generation prefix and upload missing blobs with conditional writes. Submit after all objects are available. The controller must be allowed to assume `storage.object_cache.read_role`. Give that role read access to the blob prefix. The temporary role session and the worker's private cache are scoped to the same generation. The worker verifies downloaded blobs with Git. Attempts report source download bytes and blob hits and misses.
+
+Omit `format` and `generation` to submit a self-contained pack with the commit, trees, and blobs. Packs may be up to 100 MiB. Checked-out files may total up to 512 MiB, with at most 100,000 tree entries. The optional output may be up to 1 GiB. Use a unique output key per run and read it after the job reports success. Buildpool uses an encrypted, conditional PUT so an existing result is preserved. Storage jobs have a one-hour execution limit and run as single attempts.
+
+Give per-run inputs and outputs an expiration longer than your queue, execution, and result retrieval window. Rotate the blob generation periodically and retain its objects past the last time you submit jobs against that generation. Configure lifecycle rules for each prefix and abort incomplete multipart uploads. With bucket versioning, expire noncurrent versions as well. [S3 lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
 
 ## Rust client
 

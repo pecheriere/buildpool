@@ -16,12 +16,16 @@ egress-token = ["dep:base64", "dep:ed25519-dalek", "dep:sha2"]
 engine = [
     "egress-token",
     "dep:aws-config",
+    "dep:aws-credential-types",
     "dep:aws-sdk-autoscaling",
     "dep:aws-sdk-ec2",
     "dep:aws-sdk-sqs",
+    "dep:aws-sdk-sts",
+    "dep:aws-sigv4",
     "dep:axum",
     "dep:base64",
     "dep:futures",
+    "dep:http",
     "dep:libc",
     "dep:rusqlite",
     "dep:sha2",
@@ -36,13 +40,17 @@ anyhow.workspace = true
 # The SDK crates' default `rustls` feature selects the legacy hyper 0.14 TLS
 # stack, which carries open advisories. `default-https-client` is the current one.
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "credentials-login", "credentials-process", "default-https-client", "rt-tokio", "sso"], optional = true }
+aws-credential-types = { version = "1", optional = true }
 aws-sdk-autoscaling = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-sdk-ec2 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 aws-sdk-sqs = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-sts = { version = "1", default-features = false, features = ["rt-tokio"], optional = true }
+aws-sigv4 = { version = "1", optional = true }
 axum = { version = "0.8", optional = true }
 base64 = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true, optional = true }
 futures = { version = "0.3", optional = true }
+http = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }

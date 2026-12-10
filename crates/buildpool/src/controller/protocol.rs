@@ -1,7 +1,7 @@
-use crate::{Attempt, Job, RunOptions};
+use crate::{Attempt, ContainerSource, Job, Networks, RunOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::num::NonZeroUsize;
+use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -9,6 +9,93 @@ pub struct Submission {
     pub job: Job,
     #[serde(default)]
     pub options: RunOptions,
+}
+
+/// A job whose source and optional output are in the controller's configured S3 bucket.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageSubmission {
+    pub job: StorageJob,
+    #[serde(default)]
+    pub options: RunOptions,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageJob {
+    pub source: StorageSource,
+    pub container: ContainerSource,
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub exclude: Vec<String>,
+    pub caches: BTreeMap<String, PathBuf>,
+    pub output: Option<StorageOutput>,
+    pub fresh: bool,
+    pub network: Networks,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageSource {
+    /// A Git pack containing the requested commit and its trees.
+    pub key: String,
+    /// The full lowercase SHA-1 of the commit Buildpool should check out.
+    pub revision: String,
+    /// Where the checkout's Git blobs are stored.
+    #[serde(default)]
+    pub format: StorageFormat,
+    /// Blob-key generation under the configured prefix for a git-objects source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StorageFormat {
+    /// The same pack also contains every blob.
+    #[default]
+    Pack,
+    /// Blobs are addressed by Git object ID under the configured blob prefix.
+    GitObjects,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageOutput {
+    /// A regular file under the job's workspace.
+    pub path: PathBuf,
+    /// The object key to create on successful execution.
+    pub key: String,
+}
+
+#[cfg(feature = "engine")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredSubmission {
+    pub(crate) job: Job,
+    #[serde(default)]
+    pub(crate) options: RunOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) storage: Option<StoredStorage>,
+}
+
+#[cfg(feature = "engine")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredStorage {
+    pub(crate) source: StorageSource,
+    pub(crate) output: Option<StorageOutput>,
+}
+
+#[cfg(feature = "engine")]
+impl From<Submission> for StoredSubmission {
+    fn from(spec: Submission) -> Self {
+        Self {
+            job: spec.job,
+            options: spec.options,
+            storage: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
