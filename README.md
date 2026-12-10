@@ -122,6 +122,8 @@ See the [Spot pilot plan](docs/plans/spot-pilot.md) for the matched On-Demand ba
 
 Source files are filtered using Git ignore rules and mounted under `/workspace`. Pass `--env NAME=VALUE` for declared environment variables and `--exclude GLOB` for other files to omit. Ordinary commands can replay cached results. Use `--fresh` for live tests or commands that must execute each time.
 
+Set `source_file_cache = true` in a controller's pool configuration to reuse source file transfers across checkout paths, including CI archives without Git metadata. The controller uses `rsync` from its PATH to check file contents against a private temporary mirror outside the workspace. Dagger imports each job's filtered source from a stable path. The first import on a worker can still be cold. Sources larger than 128 MiB after filtering and sources with filters the mirror cannot apply use the ordinary import. A busy or unavailable mirror also falls back to that import. The `source_file_cache` timing flag records whether an attempt imported through the mirror.
+
 Use `--image IMAGE` for an OCI image or `--docker-context DIR` for a directory containing a `Dockerfile`. Dagger builds the latter on the selected worker. Dockerfile builds report context transfer and image preparation together as `environment_ms`, separately from source sync and the command request.
 
 ```sh

@@ -65,6 +65,8 @@ Show time to a ready worker within queue wait if it overlaps. Measure each durat
 
 ## Source bytes and cache policy
 
+**[call]** Provide an opt-in controller source mirror with one stable import path per worker. Refresh it by file content, then ask Dagger for an immutable filtered directory before releasing the mirror. This gives both Git worktrees and archive-based CI submissions the same incremental source transfer without a Git history dependency. Mutable build cache keys still use the original worktree identity.
+
 **[call]** Keep Dagger's filtered directory sync in the first version. Record elapsed time and bytes before adding a transfer service. If first-sync cost matters, use a Git base plus local changes or implement missing-blob upload using the Remote Execution API's CAS protocol. Dagger's directory sync already gives fast repeats on one worktree path. Hash-first transport can reduce the first upload for another path with identical files. [Dagger file-sync internals](https://github.com/dagger/dagger/blob/main/internal-docs/mutablecache.md#what-callers-actually-get) · [REAPI CAS](https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto)
 
 **[call]** Keep writable caches private to each worktree. Later, a successful trusted main run can publish a shared seed. Worktrees consume a read-only seed or a private copy and publish results only to their own scope. Keep the platform and toolchain identity in shared artifact keys.

@@ -14,6 +14,9 @@ pub struct Timing {
     pub aws_start_to_ready_ms: Option<u64>,
     pub source_sync_ms: Option<u64>,
     pub source_uploaded_bytes: Option<u64>,
+    /// The source was imported through the controller's stable mirror path.
+    #[serde(default)]
+    pub source_file_cache: bool,
     pub environment_ms: Option<u64>,
     pub execution_request_ms: Option<u64>,
     pub forced_execution: bool,

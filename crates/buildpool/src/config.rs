@@ -55,6 +55,14 @@ pub(crate) struct EgressSettings {
     pub(crate) proxy: String,
 }
 
+pub(crate) struct FileSettings {
+    pub(crate) pool: Config,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) egress: Option<EgressSettings>,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) source_file_cache: bool,
+}
+
 fn egress_proxy() -> String {
     "http://10.87.0.1:3128".to_owned()
 }
@@ -143,10 +151,10 @@ impl Config {
     }
 
     pub fn parse(contents: &str) -> Result<Self> {
-        Self::parse_file(contents).map(|(pool, _)| pool)
+        Self::parse_file(contents).map(|file| file.pool)
     }
 
-    pub(crate) fn parse_file(contents: &str) -> Result<(Self, Option<EgressSettings>)> {
+    pub(crate) fn parse_file(contents: &str) -> Result<FileSettings> {
         let mut table: toml::Table =
             toml::from_str(contents).context("parsing Buildpool configuration")?;
         let egress = table
@@ -154,11 +162,21 @@ impl Config {
             .map(toml::Value::try_into)
             .transpose()
             .context("parsing Buildpool egress settings")?;
+        let source_file_cache = table
+            .remove("source_file_cache")
+            .map(toml::Value::try_into)
+            .transpose()
+            .context("parsing source_file_cache")?
+            .unwrap_or_default();
         let config: Self = toml::Value::Table(table)
             .try_into()
             .context("parsing Buildpool configuration")?;
         config.validate()?;
-        Ok((config, egress))
+        Ok(FileSettings {
+            pool: config,
+            egress,
+            source_file_cache,
+        })
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
