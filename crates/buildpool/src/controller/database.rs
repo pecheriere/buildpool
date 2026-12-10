@@ -1,6 +1,6 @@
-use super::{ControllerConfig, JobEvent, JobTimings, JobView, StoredSubmission};
+use super::{ControllerConfig, JobEvent, JobTimings, JobView, StorageResult, StoredSubmission};
 use crate::{
-    Attempt, Config, JobResult,
+    Attempt, Config, Outcome, Timing,
     queue::{Request, now_ms},
     slots,
 };
@@ -35,8 +35,11 @@ struct Inner {
     notify: Notify,
 }
 
-const JOB_FIELDS: &str =
-    "id, status, config_version, submitted_ms, started_ms, finished_ms, worker, slot, error";
+const JOB_FIELDS: &str = "id, status, config_version, submitted_ms, started_ms, finished_ms,
+    worker, slot, error, CASE WHEN json_valid(spec) THEN
+        CAST(json_extract(spec, '$.options.wait_for_slot.secs') * 1000 +
+             (json_extract(spec, '$.options.wait_for_slot.nanos') + 999999) / 1000000 AS INTEGER)
+    END AS queue_budget_ms";
 
 const MAX_IN_FLIGHT_KEY: &str = "max-in-flight";
 
@@ -128,6 +131,9 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobView> {
         status: row.get(1)?,
         config_version: row.get(2)?,
         submitted_ms: row.get(3)?,
+        queue_budget_ms: row
+            .get::<_, Option<i64>>("queue_budget_ms")?
+            .and_then(|budget| u64::try_from(budget).ok()),
         started_ms: row.get(4)?,
         finished_ms: row.get(5)?,
         worker: row.get(6)?,
@@ -160,21 +166,30 @@ fn event(connection: &Connection, job: i64, kind: &str, data: &Value) -> Result<
     Ok(())
 }
 
+fn record_in(connection: &Connection, id: i64, attempt: &Attempt) -> Result<()> {
+    connection.execute(
+        "INSERT INTO attempts(job_id,number,record) VALUES(?1,?2,?3)",
+        params![id, attempt.attempt, serde_json::to_string(attempt)?],
+    )?;
+    event(connection, id, "attempt", &serde_json::to_value(attempt)?)
+}
+
 /// Moves a job to its terminal state and records the event, inside the caller's transaction.
 fn finish_in(
     tx: &Transaction<'_>,
     id: i64,
-    result: Result<JobResult>,
+    result: Result<StorageResult>,
     shutdown: bool,
+    now: u64,
 ) -> Result<()> {
     let status: String = tx.query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
         row.get(0)
     })?;
     let (status, result, error) = match status.as_str() {
         "cancelling" => ("cancelled", None, None),
-        "scheduling" | "running" => match result {
+        "queued" | "scheduling" | "running" => match result {
             Ok(result) => (
-                if result.exit_code == 0 {
+                if result.command.exit_code == 0 {
                     "succeeded"
                 } else {
                     "failed"
@@ -193,7 +208,7 @@ fn finish_in(
     };
     tx.execute(
         "UPDATE jobs SET status=?1,result=?2,error=?3,finished_ms=?4 WHERE id=?5",
-        params![status, result, error, timestamp_ms(now_ms()), id],
+        params![status, result, error, timestamp_ms(now), id],
     )?;
     event(tx, id, status, &json!({"error":error}))
 }
@@ -402,7 +417,7 @@ impl Database {
         })
     }
 
-    pub(crate) fn result(&self, id: i64) -> Result<Option<JobResult>> {
+    pub(crate) fn result(&self, id: i64) -> Result<Option<StorageResult>> {
         self.read(|conn| {
             let result: Option<String> = conn
                 .query_row("SELECT result FROM jobs WHERE id=?1", [id], |row| {
@@ -454,6 +469,7 @@ impl Database {
                             "this job was stored by another Buildpool version and its stored {part} no longer parses ({error}); submit it again"
                         )),
                         false,
+                        now_ms(),
                     )?,
                 }
             }
@@ -537,9 +553,72 @@ impl Database {
         Ok(view)
     }
 
-    pub(crate) fn finish(&self, id: i64, result: Result<JobResult>, shutdown: bool) -> Result<()> {
-        self.transaction(|tx| finish_in(tx, id, result, shutdown))?;
+    pub(crate) fn finish(
+        &self,
+        id: i64,
+        result: Result<StorageResult>,
+        shutdown: bool,
+    ) -> Result<()> {
+        self.transaction(|tx| finish_in(tx, id, result, shutdown, now_ms()))?;
         self.notify().notify_waiters();
+        Ok(())
+    }
+
+    /// Expire Spot jobs even when the runner has no room to claim them.
+    pub(crate) fn expire_queued_spot(&self, now: u64) -> Result<()> {
+        let changed = self.transaction(|tx| {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id, request FROM
+                 (SELECT {JOB_FIELDS}, request FROM jobs WHERE status='queued')
+                 WHERE CASE WHEN json_valid(request) THEN
+                     json_extract(request, '$.spot') = 1 AND queue_budget_ms > 0 AND
+                     submitted_ms + queue_budget_ms <= ?1
+                 ELSE 0 END",
+            ))?;
+            let rows = stmt.query_map([timestamp_ms(now)], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut changed = false;
+            for (id, request) in &rows {
+                let Ok(request) = serde_json::from_str::<Request>(request) else {
+                    continue;
+                };
+                let queue_ms = now.saturating_sub(request.submitted_ms);
+                record_in(
+                    tx,
+                    *id,
+                    &Attempt {
+                        job: id.to_string(),
+                        attempt: 1,
+                        submitted_ms: request.submitted_ms,
+                        finished_ms: now,
+                        platform: request.platform,
+                        worker: None,
+                        provider: None,
+                        market: None,
+                        outcome: Outcome::QueueDeadline,
+                        timing: Timing {
+                            queue_ms,
+                            total_ms: queue_ms,
+                            ..Timing::default()
+                        },
+                    },
+                )?;
+                finish_in(
+                    tx,
+                    *id,
+                    Err(anyhow::anyhow!("job exceeded its queue deadline")),
+                    false,
+                    now,
+                )?;
+                changed = true;
+            }
+            Ok(changed)
+        })?;
+        if changed {
+            self.notify().notify_waiters();
+        }
         Ok(())
     }
 
@@ -564,13 +643,7 @@ impl Database {
     }
 
     pub(crate) fn record(&self, id: i64, attempt: &Attempt) -> Result<()> {
-        self.transaction(|tx| {
-            tx.execute(
-                "INSERT INTO attempts(job_id,number,record) VALUES(?1,?2,?3)",
-                params![id, attempt.attempt, serde_json::to_string(attempt)?],
-            )?;
-            event(tx, id, "attempt", &serde_json::to_value(attempt)?)
-        })?;
+        self.transaction(|tx| record_in(tx, id, attempt))?;
         self.notify().notify_waiters();
         Ok(())
     }
@@ -585,11 +658,11 @@ impl Database {
                 .query_row(
                     &format!(
                         "SELECT {JOB_FIELDS}, (SELECT at_ms FROM events \
-                        WHERE job_id=?1 AND kind='scheduling' ORDER BY id LIMIT 1) \
+                        WHERE job_id=?1 AND kind='scheduling' ORDER BY id LIMIT 1) AS claimed_ms \
                         FROM jobs WHERE id=?1"
                     ),
                     [id],
-                    |row| Ok((job_row(row)?, row.get::<_, Option<i64>>(9)?)),
+                    |row| Ok((job_row(row)?, row.get::<_, Option<i64>>("claimed_ms")?)),
                 )
                 .optional()?
             else {
@@ -600,8 +673,10 @@ impl Database {
             let before_start_ms = job.started_ms.unwrap_or(end_ms);
             let attempts = attempts_for(conn, id)?;
             let queue_end_ms = claimed_ms.or_else(|| {
+                let expired_in_queue = matches!(attempts.as_slice(), [attempt]
+                    if attempt.outcome == Outcome::QueueDeadline);
                 (job.started_ms.is_none()
-                    && attempts.is_empty()
+                    && (attempts.is_empty() || expired_in_queue)
                     && matches!(job.status.as_str(), "queued" | "cancelled" | "failed"))
                 .then_some(end_ms)
             });

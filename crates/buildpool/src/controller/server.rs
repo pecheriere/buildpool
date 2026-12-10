@@ -1,8 +1,8 @@
 use super::{
-    ControllerCapacity, ControllerConfig, Database, JobEvent, JobTimings, JobView, Submission,
-    database::Claimed,
+    ControllerCapacity, ControllerConfig, Database, JobEvent, JobTimings, JobView, StorageResult,
+    Submission, database::Claimed,
 };
-use crate::{Attempt, ContainerSource, JobResult, Pool, Stats, queue::Ticket};
+use crate::{Attempt, ContainerSource, Pool, Stats, queue::Ticket};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -297,6 +297,7 @@ async fn enqueue(
     mut spec: super::StoredSubmission,
 ) -> ApiResult<(StatusCode, Json<JobView>)> {
     let pool = state.pool.read().await;
+    pool.apply_queue_policy(&mut spec.options);
     prepare(state, &pool, &mut spec).map_err(invalid)?;
     let request = pool.request(&spec.options);
     let job = state.database.enqueue(&spec, &request)?;
@@ -323,7 +324,10 @@ async fn get_job(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Jso
     Ok(Json(state.database.job(id)?.ok_or_else(not_found)?))
 }
 
-async fn get_result(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobResult>> {
+async fn get_result(
+    State(state): State<App>,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<StorageResult>> {
     let view = state.database.job(id)?.ok_or_else(not_found)?;
     Ok(Json(state.database.result(id)?.ok_or_else(|| {
         ApiError(
@@ -572,6 +576,9 @@ async fn reconcile(state: App) {
         tokio::select! {
             _ = state.shutdown.cancelled() => return,
             _ = tick.tick() => {}
+        }
+        if let Err(error) = state.database.expire_queued_spot(crate::queue::now_ms()) {
+            eprintln!("buildpool: expiring queued Spot jobs failed: {error:#}");
         }
         tokio::select! {
             _ = state.shutdown.cancelled() => return,

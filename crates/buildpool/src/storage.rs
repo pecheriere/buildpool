@@ -35,11 +35,13 @@ pub(crate) struct Transfer<'a> {
     pub(crate) storage: &'a Storage,
     pub(crate) source: &'a StorageSource,
     pub(crate) output: Option<&'a StorageOutput>,
+    pub(crate) attempt_scoped_output: bool,
 }
 
 pub(crate) struct TransferAccess<'a> {
     pub(crate) source: &'a StorageSource,
-    pub(crate) output: Option<&'a StorageOutput>,
+    pub(crate) output: Option<StorageOutput>,
+    pub(crate) attempt_scoped_output: bool,
     pub(crate) proxy: ProxyAccess,
     storage: &'a Storage,
 }
@@ -237,6 +239,16 @@ impl Storage {
 }
 
 impl<'a> Transfer<'a> {
+    pub(crate) fn output_key(&self, job: &str, attempt: u16) -> Option<String> {
+        self.output.map(|output| {
+            if self.attempt_scoped_output {
+                format!("{}.job-{job}.attempt-{attempt}", output.key)
+            } else {
+                output.key.clone()
+            }
+        })
+    }
+
     pub(crate) fn authorize(
         &self,
         egress: &Egress,
@@ -254,7 +266,14 @@ impl<'a> Transfer<'a> {
         )?;
         Ok(TransferAccess {
             source: self.source,
-            output: self.output,
+            output: self
+                .output
+                .zip(self.output_key(job, attempt))
+                .map(|(output, key)| StorageOutput {
+                    path: output.path.clone(),
+                    key,
+                }),
+            attempt_scoped_output: self.attempt_scoped_output,
             proxy,
             storage: self.storage,
         })

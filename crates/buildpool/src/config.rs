@@ -112,6 +112,8 @@ pub struct AwsConfig {
     /// MagicDNS domain of workers enrolled as `buildpool-<instance-id>`.
     pub tailscale_dns_suffix: Option<String>,
     pub interruption_queue: Option<String>,
+    /// Override the queue deadline of Spot-eligible submissions in seconds.
+    pub spot_queue_seconds: Option<NonZeroU16>,
     #[serde(default)]
     pub instances: Vec<AwsInstance>,
     #[serde(default)]

@@ -8,6 +8,9 @@ async fn storage_job_admission_scopes_objects_and_keeps_the_queued_contract() {
     let signer = crate::egress::tests::fixture(keys.path());
     let config = format!(
         r#"{CONFIG}
+[aws]
+region = "us-east-2"
+spot_queue_seconds = 900
 [egress]
 signing_key = {:?}
 [storage]
@@ -50,18 +53,111 @@ read_role = "arn:aws:iam::123456789012:role/blob-reader"
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{pointer}");
     }
+    for (retries, id, queue_seconds, first, winner) in [
+        (None, 1, 180, "results/ci/attempt-1", "results/ci/attempt-1"),
+        (
+            Some(1),
+            2,
+            900,
+            "results/ci/attempt-1.job-2.attempt-1",
+            "results/ci/attempt-1.job-2.attempt-2",
+        ),
+    ] {
+        let mut submission = valid.clone();
+        submission["options"] = json!({"spot_retries": retries});
+        let (status, body) = send_to(
+            state.clone(),
+            reqwest::Method::POST,
+            "/v1/storage-jobs",
+            &submission.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let view: JobView = serde_json::from_str(&body).unwrap();
+        assert_eq!(view.queue_budget_ms, Some(queue_seconds * 1000));
+        let claim = state.database.claim().unwrap().unwrap();
+        assert_eq!(claim.id, id);
+        assert_eq!(claim.request.spot, retries.is_some());
+        assert_eq!(claim.job.options.wait_for_slot.as_secs(), queue_seconds);
+        let storage = claim.job.storage.unwrap();
+        assert_eq!(storage.source.generation.as_deref(), Some("2026-week-49"));
+        assert_eq!(storage.source.key, "inputs/ci/tree.pack");
+        assert_eq!(storage.output.as_ref().unwrap().key, "results/ci/attempt-1");
+        assert!(claim.job.job.output.is_none());
+        let pool = state.pool.read().await;
+        let transfer = pool
+            .storage_transfer(&storage.source, storage.output.as_ref(), &claim.job.options)
+            .unwrap();
+        let job = id.to_string();
+        assert_eq!(transfer.output_key(&job, 1).as_deref(), Some(first));
+        let attempts = if retries.is_some() { 2 } else { 1 };
+        state
+            .database
+            .finish(
+                id,
+                Ok(StorageResult {
+                    command: crate::JobResult {
+                        worker: "test-worker".to_owned(),
+                        slot: 1,
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        attempts,
+                        wall_ms: 0,
+                        timing: crate::Timing::default(),
+                    },
+                    storage_output_key: transfer.output_key(&job, attempts),
+                }),
+                false,
+            )
+            .unwrap();
+        let (status, body) = send_to(
+            state.clone(),
+            reqwest::Method::GET,
+            &format!("/v1/jobs/{id}/result"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["storage_output_key"],
+            winner
+        );
+    }
+
+    let mut waiting = valid;
+    waiting["options"] = json!({"spot_retries": 1, "wait_for_slot": {"secs":1,"nanos":0}});
     let (status, body) = send_to(
         state.clone(),
         reqwest::Method::POST,
         "/v1/storage-jobs",
-        &valid.to_string(),
+        &waiting.to_string(),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let claim = state.database.claim().unwrap().unwrap();
-    let storage = claim.job.storage.unwrap();
-    assert_eq!(storage.source.generation.as_deref(), Some("2026-week-49"));
-    assert_eq!(storage.source.key, "inputs/ci/tree.pack");
-    assert_eq!(storage.output.unwrap().key, "results/ci/attempt-1");
-    assert!(claim.job.job.output.is_none());
+    let view: JobView = serde_json::from_str(&body).unwrap();
+    let submitted = u64::try_from(view.submitted_ms).unwrap();
+    state
+        .database
+        .expire_queued_spot(submitted + 899_999)
+        .unwrap();
+    assert_eq!(
+        state.database.job(view.id).unwrap().unwrap().status,
+        "queued"
+    );
+    state
+        .database
+        .expire_queued_spot(submitted + 900_000)
+        .unwrap();
+    let finished = state.database.job(view.id).unwrap().unwrap();
+    assert_eq!(finished.status, "failed");
+    assert!(finished.started_ms.is_none());
+    let timings = state.database.timings(view.id).unwrap().unwrap();
+    assert_eq!(timings.controller_queue_ms, Some(900_000));
+    assert_eq!(timings.attempts.len(), 1);
+    assert_eq!(
+        timings.attempts[0].attempt.outcome,
+        crate::Outcome::QueueDeadline
+    );
+    assert_eq!(timings.attempts[0].attempt.timing.total_ms, 900_000);
 }
