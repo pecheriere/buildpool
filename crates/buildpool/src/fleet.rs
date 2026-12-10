@@ -165,12 +165,6 @@ struct Capacity {
 }
 
 impl Capacity {
-    fn ready_available(self) -> u32 {
-        self.ready
-            .saturating_mul(self.slots)
-            .saturating_sub(self.busy_slots)
-    }
-
     fn available(self) -> u32 {
         self.desired
             .max(self.ready)
@@ -225,14 +219,6 @@ fn assign(
             })
             .map(|(i, _)| i)
             .collect();
-        if let Some(index) = group_choices
-            .iter()
-            .copied()
-            .find(|&i| fleets[i].count < capacities[i].ready_available())
-        {
-            fleets[index].add(request);
-            continue;
-        }
         let fleet_options = view
             .fleets
             .iter()
@@ -249,6 +235,9 @@ fn assign(
             })
             .map(|(i, _)| i);
         let on_demand: Vec<usize> = fleet_options.collect();
+        // A queued job can outlive the fallback threshold even when EC2
+        // reports a Spot host InService. The Dagger engine may be unreachable.
+        // Admission still tries usable Spot slots first.
         if on_demand.is_empty()
             && let Some(i) = group_choices
                 .iter()
@@ -571,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn spot_demand_prefers_ready_capacity_and_waits_to_use_fallback() {
+    fn spot_demand_requests_fallback_at_the_threshold_even_with_in_service_hosts() {
         let config = crate::Config::parse(
             r#"default_platform = "linux/amd64"
 [aws]
@@ -640,7 +629,7 @@ max_instances = 1"#,
         assert_eq!(demand(&request, ready), [0, 1]);
         assert_eq!(demand(&request, booting), [0, 1]);
         request.submitted_ms = now_ms().saturating_sub(61_000);
-        assert_eq!(demand(&request, ready), [0, 1]);
+        assert_eq!(demand(&request, ready), [1, 0]);
         assert_eq!(demand(&request, booting), [1, 0]);
         request.spot = false;
         assert_eq!(demand(&request, ready), [1, 0]);

@@ -42,6 +42,7 @@ engine = "tcp://127.0.0.1:23491"
 # profile = "buildpool"
 # tailscale_dns_suffix = "example.ts.net"
 # interruption_queue = "https://sqs.us-east-2.amazonaws.com/123456789012/buildpool-interruptions"
+# spot_queue_seconds = 900
 #
 # [[aws.instances]]
 # name = "personal-builder"

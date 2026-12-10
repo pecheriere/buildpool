@@ -15,7 +15,8 @@ pub(crate) use database::Database;
 pub(crate) use protocol::StoredSubmission;
 pub use protocol::{
     ControllerCapacity, ControllerConfig, JobAttemptTimings, JobEvent, JobTimings, JobView,
-    StorageFormat, StorageJob, StorageOutput, StorageSource, StorageSubmission, Submission,
+    StorageFormat, StorageJob, StorageOutput, StorageResult, StorageSource, StorageSubmission,
+    Submission,
 };
 #[cfg(feature = "engine")]
 pub use server::{ServeOptions, serve};

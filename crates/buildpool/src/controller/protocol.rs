@@ -1,3 +1,4 @@
+use crate::JobResult;
 use crate::{Attempt, ContainerSource, Job, Networks, RunOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,6 +88,17 @@ pub(crate) struct StoredStorage {
     pub(crate) output: Option<StorageOutput>,
 }
 
+/// Keep the existing command result on the wire and persist the output key
+/// alongside it in the same terminal write.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StorageResult {
+    #[serde(flatten)]
+    pub command: JobResult,
+    /// The published object from the successful attempt, if it wrote output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_output_key: Option<String>,
+}
+
 #[cfg(feature = "engine")]
 impl From<Submission> for StoredSubmission {
     fn from(spec: Submission) -> Self {
@@ -104,6 +116,9 @@ pub struct JobView {
     pub status: String,
     pub config_version: i64,
     pub submitted_ms: i64,
+    /// Effective admission budget per attempt, in milliseconds.
+    #[serde(default)]
+    pub queue_budget_ms: Option<u64>,
     pub started_ms: Option<i64>,
     pub finished_ms: Option<i64>,
     pub worker: Option<String>,
