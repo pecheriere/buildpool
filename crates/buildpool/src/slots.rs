@@ -156,6 +156,14 @@ impl Slots {
     }
 
     pub(crate) fn try_acquire(&self, worker: &Worker) -> Result<Option<Slot>> {
+        self.try_acquire_excluding(worker, &[])
+    }
+
+    pub(crate) fn try_acquire_excluding(
+        &self,
+        worker: &Worker,
+        excluded: &[u16],
+    ) -> Result<Option<Slot>> {
         match self {
             Self::Files(dir) => {
                 let Some(gate) = lock(&dir.join(format!("{}.gate", worker.name)), true)? else {
@@ -165,6 +173,9 @@ impl Slots {
                     return Ok(None);
                 }
                 for number in 1..=worker.slots.get() {
+                    if excluded.contains(&number) {
+                        continue;
+                    }
                     if let Some(file) = lock(&slot_path(dir, worker, number), false)? {
                         let activity = dir.join(format!("{}.activity", worker.name));
                         touch(&activity)?;
@@ -186,19 +197,17 @@ impl Slots {
                 }
                 Ok(None)
             }
-            Self::Sqlite(database) => {
-                Ok(database
-                    .lease(&worker.name, worker.slots.get())?
-                    .map(|number| Slot {
-                        worker: worker.clone(),
+            Self::Sqlite(database) => Ok(database
+                .lease(&worker.name, worker.slots.get(), excluded)?
+                .map(|number| Slot {
+                    worker: worker.clone(),
+                    number,
+                    _lease: Lease::Sqlite {
+                        database: database.clone(),
+                        worker: worker.name.clone(),
                         number,
-                        _lease: Lease::Sqlite {
-                            database: database.clone(),
-                            worker: worker.name.clone(),
-                            number,
-                        },
-                    }))
-            }
+                    },
+                })),
         }
     }
 
@@ -323,5 +332,28 @@ mod tests {
         assert!(another.try_acquire(&worker).unwrap().is_none());
         pool.clear_draining(&worker.name).unwrap();
         assert!(another.try_acquire(&worker).unwrap().is_some());
+    }
+
+    #[test]
+    fn admission_can_skip_unready_slots_for_one_job() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = "default_platform = \"linux/amd64\"\n[[workers]]\nname = \"engine\"\nprovider = \"mac\"\nplatform = \"linux/amd64\"\nslots = 2";
+        let worker = crate::Config::parse(config).unwrap().workers.remove(0);
+        let database = Database::open(&directory.path().join("controller.sqlite"), config).unwrap();
+        for pool in [
+            Slots::open(directory.path()).unwrap(),
+            Slots::Sqlite(database),
+        ] {
+            let second = pool.try_acquire_excluding(&worker, &[1]).unwrap().unwrap();
+            assert_eq!(second.number, 2);
+            assert!(pool.try_acquire_excluding(&worker, &[1]).unwrap().is_none());
+            assert_eq!(pool.try_acquire(&worker).unwrap().unwrap().number, 1);
+            drop(second);
+            assert!(
+                pool.try_acquire_excluding(&worker, &[1, 2])
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

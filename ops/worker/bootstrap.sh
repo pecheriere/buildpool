@@ -20,6 +20,45 @@ if [[ -n "$tailnet_client$tailnet_suffix" ]]; then
   engine_port=1235
 fi
 
+slot_count=${BUILDPOOL_SLOT_COUNT:-}
+slot_cpus=${BUILDPOOL_SLOT_CPUS:-}
+slot_memory=${BUILDPOOL_SLOT_MEMORY_MIB:-}
+slot_port=${BUILDPOOL_SLOT_PORT:-}
+host_cpus=${BUILDPOOL_HOST_RESERVE_CPUS:-1}
+host_memory=${BUILDPOOL_HOST_RESERVE_MEMORY_MIB:-1024}
+if [[ -n "$slot_count$slot_cpus$slot_memory$slot_port" ]]; then
+  slot_port=${slot_port:-1234}
+  positive_integer='^[1-9][0-9]{0,8}$'
+  nonnegative_integer='^(0|[1-9][0-9]{0,8})$'
+  if [[ ! "$slot_count" =~ $positive_integer || ! "$slot_cpus" =~ $positive_integer ||
+        ! "$slot_memory" =~ $positive_integer || ! "$slot_port" =~ $positive_integer ||
+        ! "$host_cpus" =~ $nonnegative_integer || ! "$host_memory" =~ $nonnegative_integer ]]; then
+    printf '%s\n' 'Set valid BUILDPOOL_SLOT_COUNT, BUILDPOOL_SLOT_CPUS and BUILDPOOL_SLOT_MEMORY_MIB together.' >&2
+    exit 2
+  fi
+  engine_port=$slot_port
+  if [[ -n "$tailnet_client" ]]; then
+    # Keep the two ranges disjoint so a withdrawn tailnet endpoint has no
+    # same-port loopback fallback, including when another slot is running.
+    engine_port=$((slot_port + 64))
+  fi
+  if ((slot_count > 64 || slot_port < 1024 || engine_port + slot_count - 1 > 65535)); then
+    printf '%s\n' 'The slot engine port range must fit in ports 1024 through 65535 and at most 64 slots.' >&2
+    exit 2
+  fi
+  if [[ $(stat -fc %T /sys/fs/cgroup) != cgroup2fs ]]; then
+    printf '%s\n' 'Buildpool resource slots require cgroup v2.' >&2
+    exit 2
+  fi
+  read -r -a cpu_ids <<<"$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)))')"
+  memory_mib=$(awk '/^MemTotal:/ { printf "%d", $2 / 1024 }' /proc/meminfo)
+  if ((slot_count * slot_cpus + host_cpus > ${#cpu_ids[@]} ||
+       slot_count * slot_memory + host_memory > memory_mib)); then
+    printf '%s\n' 'Buildpool slot allocations and host reserve exceed the worker CPU or RAM capacity.' >&2
+    exit 2
+  fi
+fi
+
 EGRESS_TAG='v0.2.1'
 EGRESS_SHA256='eb7042dda442106aae8f7d7b14352893a4efe55d640f728e28a03baa7bee4543'
 if [[ ! "$EGRESS_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
@@ -32,6 +71,19 @@ fi
 # The trap never aborts itself, so a failing cleanup step does not hide the
 # original exit status.
 egress_download=
+remove_engines() {
+  local containers
+  local -a slot_containers
+  containers=$(docker ps -aq --filter label=buildpool.slot-engine=true) || return
+  if [[ -n "$containers" ]]; then
+    mapfile -t slot_containers <<<"$containers"
+    docker rm -f "${slot_containers[@]}" || return
+  fi
+  if docker container inspect dagger-engine >/dev/null 2>&1; then
+    docker rm -f dagger-engine
+  fi
+}
+
 cleanup_on_failure() {
   local status=$?
   set +e
@@ -40,7 +92,7 @@ cleanup_on_failure() {
   fi
   if [ "$status" -ne 0 ]; then
     systemctl stop buildpool-egress.service
-    docker rm -f dagger-engine || systemctl stop docker.socket docker.service
+    remove_engines || systemctl stop docker.socket docker.service
   fi
   return "$status"
 }
@@ -90,19 +142,19 @@ destroy table bridge buildpool
 table inet buildpool {
   chain input {
     type filter hook input priority filter - 10;
-    iifname "dagger0" ct state established,related accept
-    iifname "dagger0" ip daddr 10.87.0.1 tcp dport 3128 accept
-    iifname "dagger0" counter reject with icmpx admin-prohibited
+    iifname "dagger*" ct state established,related accept
+    iifname "dagger*" ip daddr 10.87.0.1 tcp dport 3128 accept
+    iifname "dagger*" counter reject with icmpx admin-prohibited
   }
 
   chain forward {
     type filter hook forward priority filter - 10; policy drop;
-    iifname "dagger0" ip daddr 169.254.169.254 counter reject with icmpx admin-prohibited
-    iifname "dagger0" ip6 daddr fd00:ec2::254 counter reject with icmpx admin-prohibited
-    iifname "dagger0" ip daddr 100.64.0.0/10 counter reject with icmpx admin-prohibited
-    iifname "dagger0" oifname "tailscale0" counter reject with icmpx admin-prohibited
-    iifname "dagger0" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } ip daddr != 10.87.0.0/16 counter reject with icmpx admin-prohibited
-    iifname "dagger0" counter reject with icmpx admin-prohibited
+    iifname "dagger*" ip daddr 169.254.169.254 counter reject with icmpx admin-prohibited
+    iifname "dagger*" ip6 daddr fd00:ec2::254 counter reject with icmpx admin-prohibited
+    iifname "dagger*" ip daddr 100.64.0.0/10 counter reject with icmpx admin-prohibited
+    iifname "dagger*" oifname "tailscale0" counter reject with icmpx admin-prohibited
+    iifname "dagger*" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } ip daddr != 10.87.0.0/16 counter reject with icmpx admin-prohibited
+    iifname "dagger*" counter reject with icmpx admin-prohibited
     ct state established,related accept
   }
 
@@ -128,7 +180,7 @@ $(resolver_rules)
 table bridge buildpool {
   chain forward {
     type filter hook forward priority filter - 10;
-    meta ibrname "dagger0" counter drop
+    meta ibrname "dagger*" counter drop
   }
 }
 EOF
@@ -226,18 +278,162 @@ systemctl enable buildpool-firewall
 systemctl restart buildpool-firewall
 sysctl --system >/dev/null
 systemctl restart systemd-resolved
+
+withdraw_slot_forwards() {
+  local previous=$1
+  local count public_base engine_base status index public target matches conflicts
+  # Foreground forwards disappear when their owning service stops. Do this
+  # before binding replacement engines, even if this apply selects SSM.
+  if [[ -f /etc/systemd/system/buildpool-tailscale-worker.service ]]; then
+    systemctl disable --now buildpool-tailscale-worker.service
+  fi
+  if [[ -z "$tailnet_client" ]]; then
+    if [[ -f "$previous" ]]; then
+      # Userspace Tailscale can forward the same port without Serve. Keep the
+      # daemon stopped across reboots when retiring a managed tailnet endpoint.
+      systemctl disable --now tailscaled.service
+    elif systemctl is-active --quiet tailscaled.service || systemctl is-enabled --quiet tailscaled.service; then
+      printf '%s\n' 'Disable Tailscale before provisioning an SSM-only worker.' >&2
+      return 1
+    fi
+    return 0
+  fi
+  if ! systemctl is-active --quiet tailscaled.service; then
+    # With an existing Buildpool registration, verify the persisted mappings
+    # before allowing the daemon and its replacement listeners to coexist.
+    [[ ! -f "$previous" ]] || systemctl start tailscaled.service
+  fi
+  systemctl is-active --quiet tailscaled.service || return 0
+  status=$(tailscale serve status --json)
+  if [[ -f "$previous" ]]; then
+    count= public_base= engine_base=
+    count=$(awk -F= '$1 == "BUILDPOOL_TAILSCALE_SLOT_COUNT" {print $2}' "$previous")
+    public_base=$(awk -F= '$1 == "BUILDPOOL_TAILSCALE_SLOT_PORT" {print $2}' "$previous")
+    engine_base=$(awk -F= '$1 == "BUILDPOOL_TAILSCALE_ENGINE_PORT" {print $2}' "$previous")
+    count=${count:-1}
+    public_base=${public_base:-1234}
+    engine_base=${engine_base:-1235}
+    if [[ ! "$count" =~ ^[1-9][0-9]?$ || ! "$public_base" =~ ^[1-9][0-9]{0,4}$ ||
+          ! "$engine_base" =~ ^[1-9][0-9]{0,4}$ ]] ||
+       ((count > 64 || public_base + count - 1 > 65535 || engine_base + count - 1 > 65535)); then
+      printf '%s\n' 'Cannot verify the previous Buildpool Tailscale port ranges.' >&2
+      return 1
+    fi
+    if ((public_base < engine_port + ${slot_count:-1} && engine_port < public_base + count)); then
+      printf '%s\n' 'The previous Tailscale public range overlaps the replacement Dagger listeners.' >&2
+      return 1
+    fi
+    for ((index=0; index<count; index++)); do
+      public=$((public_base + index))
+      target="127.0.0.1:$((engine_base + index))"
+      matches=$(jq --arg port "$public" --arg target "$target" '
+          .TCP[$port].TCPForward as $forward |
+          $forward == $target or
+          ($port == "1234" and $target == "127.0.0.1:1235" and $forward == "127.0.0.1:1234")
+      ' <<<"$status")
+      if [[ "$matches" == true ]]; then
+        tailscale serve --tcp="$public" off
+      fi
+    done
+    status=$(tailscale serve status --json)
+  fi
+  conflicts=$(jq --argjson first "$engine_port" --argjson count "${slot_count:-1}" '
+      any((.TCP, .Foreground[]?.TCP) | .[]? | .TCPForward // empty;
+          test("^(127\\.0\\.0\\.1|localhost|\\[::1\\]):[0-9]+$") and
+          ((split(":")[-1] | tonumber) as $port | $port >= $first and $port < $first + $count))
+  ' <<<"$status")
+  if [[ "$conflicts" != false ]]; then
+    printf '%s\n' 'An existing Tailscale forward targets a replacement Dagger listener.' >&2
+    return 1
+  fi
+}
+withdraw_slot_forwards /etc/buildpool/tailscale-worker.env
+
 # A controlled reapply can follow a recent Docker start or rollback.
 systemctl reset-failed docker.service docker.socket
 systemctl restart docker
 
-# 4. Replace the engine, keeping its cache volume.
-if docker container inspect dagger-engine >/dev/null 2>&1; then
-  docker rm -f dagger-engine
+# 4. Replace the engines, keeping their cache volumes.
+previous_slot_engines=$(docker ps -aq --filter label=buildpool.slot-engine=true)
+remove_engines
+if [[ -n "$slot_count$previous_slot_engines" ]]; then
+  # Slot 1's bridge shrinks from /16 to /24 when enabling allocations.
+  # Clear the reserved bridges only after all their engines have stopped.
+  for ((number=1; number<=64; number++)); do
+    bridge="dagger-bp${number}0"
+    if ((number == 1)); then bridge=dagger0; fi
+    if ip link show dev "$bridge" >/dev/null 2>&1; then
+      ip link delete dev "$bridge" type bridge
+    fi
+  done
 fi
-docker run -d --name dagger-engine --privileged --network host \
-  --restart unless-stopped -v dagger-engine-cache:/var/lib/dagger \
-  "$ENGINE_IMAGE" \
-  --addr "tcp://127.0.0.1:$engine_port" --network-name dagger --network-cidr 10.87.0.0/16
+
+verify_slot_limits() {
+  local name=$1 id pid group quota period effective memory swap
+  read -r id pid < <(docker inspect -f '{{.Id}} {{.State.Pid}}' "$name")
+  group=$(awk -F: '$1 == 0 { print $3 }' "/proc/$pid/cgroup")
+  # Dagger moves itself into an init subgroup. Docker applies the caps at
+  # the container's cgroup above it, where they constrain all descendants.
+  while [[ -n "$group" && "$group" != / && ${group##*/} != "$id" && ${group##*/} != "docker-$id.scope" ]]; do
+    group=${group%/*}
+  done
+  if [[ -z "$group" || "$group" == / ]]; then
+    printf 'Cannot locate the cgroup for %s.\n' "$name" >&2
+    return 1
+  fi
+  group="/sys/fs/cgroup$group"
+  read -r quota period <"$group/cpu.max"
+  read -r memory <"$group/memory.max"
+  read -r swap <"$group/memory.swap.max"
+  effective=$(awk -F, '{ for (i=1; i<=NF; i++) { n=split($i,range,"-"); count+=(n==2 ? range[2]-range[1]+1 : 1) } } END { print count }' "$group/cpuset.cpus.effective")
+  if [[ ! "$quota" =~ ^[0-9]+$ || ! "$memory" =~ ^[0-9]+$ || "$swap" != 0 ]] ||
+     ((quota != period * slot_cpus || effective != slot_cpus || memory != slot_memory * 1048576)); then
+    printf 'The kernel resource limits for %s differ from its allocation.\n' "$name" >&2
+    return 1
+  fi
+}
+
+if [[ -z "$slot_count" ]]; then
+  docker run -d --name dagger-engine --privileged --network host \
+    --restart unless-stopped -v dagger-engine-cache:/var/lib/dagger \
+    "$ENGINE_IMAGE" \
+    --addr "tcp://127.0.0.1:$engine_port" --network-name dagger --network-cidr 10.87.0.0/16
+else
+  install -d -m 0755 /etc/buildpool/dagger-bin
+  # Engines share the host network and must serialize their CNI iptables
+  # operations even though their filesystems are separate.
+  touch /etc/buildpool/dagger-xtables.lock
+  cat >/etc/buildpool/dagger-bin/dnsmasq <<'EOF'
+#!/bin/sh
+# Dagger generates a DNS config per bridge. Bind only that interface so
+# all slot engines can share the host network namespace.
+for executable in /usr/sbin/dnsmasq /usr/bin/dnsmasq; do
+  if [ -x "$executable" ]; then exec "$executable" --bind-dynamic "$@"; fi
+done
+exit 127
+EOF
+  chmod 0755 /etc/buildpool/dagger-bin/dnsmasq
+  for ((index=0; index<slot_count; index++)); do
+    number=$((index + 1))
+    name="dagger-engine-slot-$number"
+    cache="dagger-engine-cache-slot-$number"
+    network="dagger-bp$number"
+    if ((index == 0)); then name=dagger-engine; cache=dagger-engine-cache; network=dagger; fi
+    allocation=("${cpu_ids[@]:host_cpus+index*slot_cpus:slot_cpus}")
+    cpuset=$(IFS=,; printf '%s' "${allocation[*]}")
+    docker run -d --name "$name" --label buildpool.slot-engine=true \
+      --privileged --network host --cgroupns private --restart unless-stopped \
+      --cpus "$slot_cpus" --cpuset-cpus "$cpuset" \
+      --memory "${slot_memory}m" --memory-swap "${slot_memory}m" \
+      --env "_EXPERIMENTAL_DAGGER_ENGINE_NAME=buildpool-slot-$number-c$slot_cpus-m$slot_memory" \
+      --env PATH=/buildpool-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      -v /etc/buildpool/dagger-bin:/buildpool-bin:ro \
+      -v /etc/buildpool/dagger-xtables.lock:/run/xtables.lock -v "$cache:/var/lib/dagger" \
+      "$ENGINE_IMAGE" --addr "tcp://127.0.0.1:$((engine_port + index))" \
+      --network-name "$network" --network-cidr "10.87.$index.0/24"
+    verify_slot_limits "$name"
+  done
+fi
 
 # Docker brings up the bridge as the engine starts. The service retries its
 # bind after reboot, and a bootstrap checks that the proxy is listening.
@@ -259,6 +455,8 @@ EnvironmentFile=/etc/buildpool/tailscaled.env
 EOF
   printf 'BUILDPOOL_TAILSCALE_CLIENT_ID=%s\nBUILDPOOL_TAILSCALE_DNS_SUFFIX=%s\n' \
     "$tailnet_client" "$tailnet_suffix" >/etc/buildpool/tailscale-worker.env
+  printf 'BUILDPOOL_TAILSCALE_SLOT_COUNT=%s\nBUILDPOOL_TAILSCALE_SLOT_PORT=%s\nBUILDPOOL_TAILSCALE_ENGINE_PORT=%s\n' \
+    "${slot_count:-1}" "${slot_port:-1234}" "$engine_port" >>/etc/buildpool/tailscale-worker.env
 
   cat >/usr/local/libexec/buildpool-tailscale-worker <<'EOF'
 #!/usr/bin/env bash
@@ -274,33 +472,39 @@ unset token
 [[ "$instance" =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]]
 hostname="buildpool-$instance"
 tag=tag:buildpool-worker
-target=127.0.0.1:1235
+count=${BUILDPOOL_TAILSCALE_SLOT_COUNT:-1}
+public_base=${BUILDPOOL_TAILSCALE_SLOT_PORT:-1234}
+engine_base=${BUILDPOOL_TAILSCALE_ENGINE_PORT:-1235}
+bindings=$(jq -cn --argjson count "$count" --argjson public "$public_base" --argjson engine "$engine_base" '
+    [range($count) | {port: ($public + . | tostring), target: ("127.0.0.1:" + ($engine + . | tostring))}]')
 
-# A manually enrolled Buildpool worker may still have a persistent forward
-# on this port. Migrate only the Buildpool mapping to the service lifecycle.
+# Port ownership was checked during bootstrap. A later manual Serve rule
+# must be cleared before this service can start.
 serve_config=$(tailscale serve status --json)
-if jq -e '.TCP["1234"] != null' <<<"$serve_config" >/dev/null; then
-    if ! jq -e --arg target "$target" '
-        .TCP["1234"].TCPForward | . == "127.0.0.1:1234" or . == $target
-    ' <<<"$serve_config" >/dev/null; then
-        printf '%s\n' 'Tailscale TCP 1234 is already configured for another service.' >&2
-        exit 1
-    fi
-    tailscale serve --tcp=1234 off
-fi
-
-# After a boot, Docker may take a moment to start the engine.
-for ((attempt=0; attempt<20; attempt++)); do
-    listeners=$(ss -H -ltn '( sport = :1235 )' | awk '{ print $4 }')
-    if [[ -n "$listeners" ]]; then break; fi
-    sleep 1
-done
-if [[ "$listeners" != "$target" ]]; then
-    printf 'Dagger must listen exclusively on %s.\n' "$target" >&2
+if ! jq -e --argjson bindings "$bindings" '
+    .TCP as $ports | all($bindings[]; $ports[.port] == null)
+' <<<"$serve_config" >/dev/null; then
+    printf '%s\n' 'A Buildpool Tailscale port already has a persistent forward or could not be verified.' >&2
     exit 1
 fi
-if [[ -n "$(ss -H -ltn '( sport = :1234 )')" ]]; then
-    printf '%s\n' 'Host TCP 1234 must be free for the Tailscale endpoint.' >&2
+
+# After a boot, Docker may take a moment to start the engines.
+listeners_ready() {
+    local slot public engine listeners
+    for ((slot=0; slot<count; slot++)); do
+        public=$((public_base + slot))
+        engine=$((engine_base + slot))
+        listeners=$(ss -H -ltn "( sport = :$engine )" | awk '{ print $4 }')
+        [[ "$listeners" == "127.0.0.1:$engine" ]] || return 1
+        [[ -z "$(ss -H -ltn "( sport = :$public )")" ]] || return 1
+    done
+}
+for ((attempt=0; attempt<20; attempt++)); do
+    if listeners_ready; then break; fi
+    sleep 1
+done
+if ! listeners_ready; then
+    printf '%s\n' 'Dagger must listen on the private loopback ports and leave every Tailscale port free.' >&2
     exit 1
 fi
 
@@ -334,22 +538,50 @@ tailscale serve status --json | jq -e '[.AllowFunnel[]?] | all(. == false)' >/de
 }
 # Foreground Serve withdraws the forward when this unit stops, including on a
 # daemon restart. A persisted forward could bypass the next readiness check.
-tailscale serve --tcp 1234 "tcp://$target" &
-serve_pid=$!
-trap 'kill "$serve_pid" 2>/dev/null || true' EXIT
+serve_pids=()
+stop_serving() {
+    if ((${#serve_pids[@]})); then kill "${serve_pids[@]}" 2>/dev/null || true; fi
+}
+trap stop_serving EXIT
+for ((slot=0; slot<count; slot++)); do
+    public=$((public_base + slot))
+    target="127.0.0.1:$((engine_base + slot))"
+    tailscale serve --tcp "$public" "tcp://$target" &
+    serve_pid=$!
+    serve_pids+=("$serve_pid")
+    # Let each foreground Serve call register before starting another one.
+    # Concurrent read-modify-write requests for the Serve config can race.
+    registered=no
+    for ((attempt=0; attempt<10; attempt++)); do
+        if ! kill -0 "$serve_pid"; then break; fi
+        if tailscale serve status --json | jq -e --arg public "$public" --arg target "$target" '
+            any(.Foreground[]?; .TCP[$public].TCPForward == $target)
+        ' >/dev/null; then
+            registered=yes
+            break
+        fi
+        sleep 0.2
+    done
+    if [[ "$registered" != yes ]]; then
+        printf 'Tailscale did not register the private Dagger forward on port %s.\n' "$public" >&2
+        exit 1
+    fi
+done
 for ((attempt=0; attempt<10; attempt++)); do
-    if ! kill -0 "$serve_pid"; then break; fi
-    if tailscale serve status --json | jq -e --arg target "$target" '
-        any(.Foreground[]?; .TCP["1234"].TCPForward == $target and
-            ([.AllowFunnel[]?] | all(. == false))) and .TCP["1234"] == null
+    if ! kill -0 "${serve_pids[@]}"; then break; fi
+    if tailscale serve status --json | jq -e --argjson bindings "$bindings" '
+        . as $config | all($bindings[];
+            . as $binding | $config.TCP[$binding.port] == null and
+            any($config.Foreground[]?; .TCP[$binding.port].TCPForward == $binding.target and
+                ([.AllowFunnel[]?] | all(. == false))))
     ' >/dev/null; then
         systemd-notify --ready
-        wait "$serve_pid"
+        wait -n "${serve_pids[@]}"
         exit 1
     fi
     sleep 1
 done
-printf '%s\n' 'Tailscale did not report a private TCP 1234 forward to Dagger.' >&2
+printf '%s\n' 'Tailscale did not report all private Dagger slot forwards.' >&2
 exit 1
 EOF
   chmod 0755 /usr/local/libexec/buildpool-tailscale-worker
@@ -370,7 +602,7 @@ EnvironmentFile=/etc/buildpool/tailscale-worker.env
 ExecStart=/usr/local/libexec/buildpool-tailscale-worker
 Restart=on-failure
 RestartSec=15s
-TimeoutStartSec=205s
+TimeoutStartSec=330s
 
 [Install]
 WantedBy=multi-user.target

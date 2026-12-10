@@ -1,5 +1,5 @@
 use crate::{
-    Market, Provider, Worker,
+    Market, Provider, SlotResources, Worker,
     aws::{Aws, Group, InstanceState},
     config::{AwsConfig, AwsFleet, AwsInstance},
     queue::{Request, now_ms},
@@ -21,13 +21,31 @@ pub(crate) struct Target {
     pub id: String,
     pub market: Market,
     pub port: u16,
+    #[serde(default)]
+    pub slot_resources: Option<SlotResources>,
     pub capacity_requested_ms: Option<u64>,
     #[serde(default)]
     pub fallback_after_seconds: Option<u64>,
 }
 
+impl Target {
+    pub(crate) fn engine_port(&self, slot: u16) -> Result<u16> {
+        if self.slot_resources.is_none() {
+            return Ok(self.port);
+        }
+        let offset = slot
+            .checked_sub(1)
+            .context("invalid resource slot number")?;
+        self.port
+            .checked_add(offset)
+            .context("resource slot port is out of range")
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Inventory {
+    #[serde(default)]
+    config: Option<AwsConfig>,
     pub refreshed_ms: u64,
     pub candidates: Vec<Candidate>,
 }
@@ -121,25 +139,17 @@ fn fleet_worker(fleet: &AwsFleet, id: &str) -> Worker {
 
 fn candidate(
     worker: Worker,
-    id: &str,
-    market: Market,
-    port: u16,
+    mut target: Target,
     slots: &Slots,
     owner: &str,
-    fallback_after_seconds: Option<u64>,
 ) -> Result<Option<Candidate>> {
     if slots.worker_flags(&worker.name)?.0 {
         return Ok(None);
     }
+    target.capacity_requested_ms = slots.state(&format!("capacity-{owner}"))?;
     Ok(Some(Candidate {
         worker,
-        target: Some(Target {
-            id: id.into(),
-            market,
-            port,
-            fallback_after_seconds,
-            capacity_requested_ms: slots.state(&format!("capacity-{owner}"))?,
-        }),
+        target: Some(target),
     }))
 }
 
@@ -283,8 +293,12 @@ fn assign(
 }
 
 pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Result<Inventory> {
-    let cached =
-        || -> Result<Inventory> { Ok(slots.state("aws-inventory.json")?.unwrap_or_default()) };
+    let cached = || -> Result<Inventory> {
+        Ok(slots
+            .state::<Inventory>("aws-inventory.json")?
+            .filter(|inventory| inventory.config.as_ref() == Some(config))
+            .unwrap_or_default())
+    };
     let inventory = cached()?;
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
         return Ok(inventory);
@@ -373,12 +387,16 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             }
             candidates.extend(candidate(
                 worker,
-                &instance.instance_id,
-                Market::OnDemand,
-                instance.port.get(),
+                Target {
+                    id: instance.instance_id.clone(),
+                    market: Market::OnDemand,
+                    port: instance.port.get(),
+                    slot_resources: instance.slot_resources,
+                    capacity_requested_ms: None,
+                    fallback_after_seconds: None,
+                },
                 slots,
                 &instance.name,
-                None,
             )?);
         }
     }
@@ -416,17 +434,22 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             }
             candidates.extend(candidate(
                 worker,
-                &member.id,
-                fleet.market,
-                fleet.port.get(),
+                Target {
+                    id: member.id.clone(),
+                    market: fleet.market,
+                    port: fleet.port.get(),
+                    slot_resources: fleet.slot_resources,
+                    capacity_requested_ms: None,
+                    fallback_after_seconds: fleet.fallback_after_seconds,
+                },
                 slots,
                 &fleet.name,
-                fleet.fallback_after_seconds,
             )?);
         }
     }
 
     let inventory = Inventory {
+        config: Some(config.clone()),
         refreshed_ms: now_ms(),
         candidates,
     };
@@ -472,6 +495,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routes_resource_leases_to_separate_engine_ports() {
+        let mut target: Target = serde_json::from_value(serde_json::json!({
+            "id": "i-00000000000000001", "market": "on-demand", "port": 1234
+        }))
+        .unwrap();
+        assert_eq!(target.engine_port(2).unwrap(), 1234);
+        target.slot_resources = Some(SlotResources {
+            cpus: 4.try_into().unwrap(),
+            memory_mib: 7168.try_into().unwrap(),
+        });
+        assert_eq!(target.engine_port(1).unwrap(), 1234);
+        assert_eq!(target.engine_port(2).unwrap(), 1235);
+        assert!(target.engine_port(0).is_err());
+        target.port = u16::MAX;
+        assert!(target.engine_port(2).is_err());
+    }
+
+    #[test]
     fn assigns_backlog_to_standby_when_running_slots_are_reserved() {
         let directory = tempfile::tempdir().unwrap();
         let slots = Slots::Files(directory.path().into());
@@ -481,6 +522,7 @@ mod tests {
             platform: "linux/amd64".into(),
             slots: 2.try_into().unwrap(),
             port: 1234.try_into().unwrap(),
+            slot_resources: None,
             idle_seconds: None,
         };
         let standby = AwsInstance {

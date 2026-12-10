@@ -37,6 +37,8 @@ engine = "tcp://127.0.0.1:23491"
 # instance_id = "i-00000000000000001"
 # platform = "linux/amd64"
 # slots = 1
+# slot_resources = { cpus = 4, memory_mib = 7168 }
+# port = 1234
 # idle_seconds = 900
 #
 # [[aws.fleets]]
@@ -45,6 +47,7 @@ engine = "tcp://127.0.0.1:23491"
 # market = "spot"
 # platform = "linux/amd64"
 # slots_per_instance = 2
+# slot_resources = { cpus = 4, memory_mib = 7168 }
 # max_instances = 2
 # idle_seconds = 900
 # scale_after_seconds = 20

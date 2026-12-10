@@ -313,6 +313,10 @@ impl Pool {
                 .and_then(|target| target.capacity_requested_ms)
                 .filter(|time| *time >= ticket.request.submitted_ms)
                 .map(|time| now_ms().saturating_sub(time));
+            let mirror_worker = target
+                .as_ref()
+                .and_then(|target| target.slot_resources)
+                .map(|_| format!("{}-slot-{}", slot.worker.name, slot.number));
 
             let execution = match ticket.leased(&slot.worker.name, slot.number) {
                 Ok(()) => tokio::select! {
@@ -329,6 +333,7 @@ impl Pool {
                                 internal_paths: &internal_paths,
                                 scoped_caches: &self.config.source_scoped_caches,
                                 files: self.source_files.as_ref(),
+                                mirror_worker: mirror_worker.as_deref().unwrap_or(&slot.worker.name),
                             },
                         ),
                     ) => Some(outcome),
@@ -479,9 +484,11 @@ impl Pool {
             })
             .context("slot wait is too long")?;
         let mut errors = HashMap::new();
+        let mut slot_errors: HashMap<String, HashMap<u16, (Instant, String)>> = HashMap::new();
         let mut cloud_problem = None;
         let mut refresh = spot_first;
         loop {
+            let mut new_slot_failure = false;
             if managed && refresh {
                 match timeout(
                     deadline.saturating_duration_since(Instant::now()),
@@ -509,6 +516,14 @@ impl Pool {
                                 .get(&candidate.worker.name)
                                 .is_none_or(|(until, _)| now >= *until)
                     })
+                    .map(|candidate| {
+                        let excluded: Vec<_> = slot_errors
+                            .get(&candidate.worker.name)
+                            .into_iter()
+                            .flat_map(|failures| failures.keys().copied())
+                            .collect();
+                        (candidate, excluded)
+                    })
                     .collect();
                 // Preserve first-ready placement when the remaining deadline is
                 // too short to make two separate admission attempts.
@@ -518,15 +533,32 @@ impl Pool {
                 let speculative = wait.is_zero() || remaining < sequential_budget;
                 let parallelism = if speculative { 8 } else { 1 };
                 let probes = stream::iter(eligible.iter().enumerate())
-                    .map(|(index, &candidate)| {
+                    .map(|(index, (candidate, excluded))| {
+                        let candidate = *candidate;
                         let alternatives = &eligible[index + 1..];
                         async move {
-                            let Some(slot) = self.slots.try_acquire(&candidate.worker)? else {
+                            let resource_worker = candidate
+                                .target
+                                .as_ref()
+                                .is_some_and(|target| target.slot_resources.is_some());
+                            let slot = if resource_worker {
+                                self.slots
+                                    .try_acquire_excluding(&candidate.worker, excluded)?
+                            } else {
+                                self.slots.try_acquire(&candidate.worker)?
+                            };
+                            let Some(slot) = slot else {
                                 return Ok(None);
                             };
+                            let failed_slot = resource_worker.then_some(slot.number);
                             let mut budget = deadline.saturating_duration_since(Instant::now());
+                            if resource_worker
+                                && excluded.len() + 1 < usize::from(candidate.worker.slots.get())
+                            {
+                                budget = budget.min(ADMISSION_WITH_FALLBACK_TIMEOUT);
+                            }
                             if !speculative {
-                                for other in alternatives {
+                                for (other, _) in alternatives {
                                     let worker = &other.worker;
                                     let free = self.slots.occupied(worker)?
                                         < u32::from(worker.slots.get());
@@ -550,13 +582,17 @@ impl Pool {
                             .await
                             .context("worker readiness timed out")
                             .and_then(|result| result);
-                            Ok::<_, anyhow::Error>(Some((&candidate.worker.name, connected)))
+                            Ok::<_, anyhow::Error>(Some((
+                                &candidate.worker.name,
+                                failed_slot,
+                                connected,
+                            )))
                         }
                     })
                     .buffer_unordered(parallelism);
                 tokio::pin!(probes);
                 while let Some(result) = probes.next().await {
-                    let Some((name, connected)) = result? else {
+                    let Some((name, failed_slot, connected)) = result? else {
                         continue;
                     };
                     match connected {
@@ -567,22 +603,31 @@ impl Pool {
                             }
                         }
                         Err(error) => {
-                            errors.insert(
-                                name.clone(),
-                                (
-                                    Instant::now() + Duration::from_secs(5),
-                                    format!("{error:#}"),
-                                ),
+                            let failure = (
+                                Instant::now() + Duration::from_secs(5),
+                                format!("{error:#}"),
                             );
+                            if let Some(number) = failed_slot {
+                                slot_errors
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .insert(number, failure);
+                                new_slot_failure = true;
+                            } else {
+                                errors.insert(name.clone(), failure);
+                            }
                         }
                     }
                 }
             }
             let now = Instant::now();
-            if now >= deadline || (wait.is_zero() && (refresh || !managed)) {
+            if now >= deadline || (wait.is_zero() && (refresh || !managed) && !new_slot_failure) {
                 break;
             }
-            if !wait.is_zero() && (refresh || !managed) {
+            if !wait.is_zero() && (refresh || !managed) && !new_slot_failure {
+                // A pass with no new failures found no untried free slot.
+                // Retry an exhausted worker after even its last failure cools.
+                slot_errors.retain(|_, failures| failures.values().any(|(until, _)| now < *until));
                 sleep_until((now + Duration::from_secs(1)).min(deadline)).await;
             }
             refresh = true;
@@ -591,6 +636,11 @@ impl Pool {
             .into_iter()
             .map(|(name, (_, error))| format!("{name}: {error}"))
             .collect();
+        detail.extend(slot_errors.into_iter().flat_map(|(name, slots)| {
+            slots
+                .into_iter()
+                .map(move |(number, (_, error))| format!("{name} slot {number}: {error}"))
+        }));
         detail.sort();
         detail.extend(cloud_problem);
         if detail.is_empty() {
@@ -633,14 +683,12 @@ impl Pool {
                         .aws
                         .as_ref()
                         .context("AWS worker without AWS configuration")?;
+                    let port = target.engine_port(slot.number)?;
                     if let Some(suffix) = &aws.tailscale_dns_suffix {
-                        slot.worker.engine = Some(format!(
-                            "tcp://buildpool-{}.{suffix}:{}",
-                            target.id, target.port
-                        ));
+                        slot.worker.engine =
+                            Some(format!("tcp://buildpool-{}.{suffix}:{port}", target.id));
                     } else {
-                        let port = target.port.try_into()?;
-                        let session = Tunnel::open(aws, &target.id, port).await?;
+                        let session = Tunnel::open(aws, &target.id, port.try_into()?).await?;
                         slot.worker.engine = Some(session.endpoint.clone());
                         tunnel = Some(session);
                     }
@@ -672,7 +720,11 @@ impl Pool {
             .context("engine connection timed out")??;
         let checks_start = Instant::now();
         timeout(NETWORK_ADMISSION_TIMEOUT, async {
-            session.probe_isolation(&slot.worker).await?;
+            let resources = target.as_ref().and_then(|target| target.slot_resources);
+            if let Some(resources) = resources {
+                session.verify_slot_profile(slot.number, resources).await?;
+            }
+            session.probe_isolation(&slot.worker, resources).await?;
             if verify_proxy {
                 let egress = self.egress.as_ref().context("egress signer missing")?;
                 session.probe_proxy(&slot.worker, egress).await?;

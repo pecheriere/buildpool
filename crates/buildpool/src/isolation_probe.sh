@@ -3,6 +3,13 @@
 set -eu
 export LC_ALL=C
 
+# The kernel caps CPU and memory at the slot engine's ancestor cgroup. The
+# effective CPU affinity remains visible inside the job's cgroup namespace.
+if [ -n "${1:-}" ] && [ "$(nproc)" != "$1" ]; then
+    printf '%s\n' 'effective CPU affinity differs from the slot allocation' >&2
+    exit 1
+fi
+
 check_tcp() {
     if output=$(timeout 3 nc -n -v -w 2 -z "$2" "$3" 2>&1); then
         printf '%s=reached\n' "$1"

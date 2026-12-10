@@ -79,11 +79,38 @@ only for those steps.
 
 ## AWS lifecycle
 
-`[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport. Bootstrap each worker with `ops/worker/bootstrap.sh`, as EC2 user data. Reapply it only when the worker is idle and out of the controller config, because replacing the engine kills running jobs. A fleet's instances are replaced through the launch template, never reapplied in place. Dagger listens on `127.0.0.1:1234` for SSM and `127.0.0.1:1235` for Tailscale.
+`[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport. Supply `ops/worker/bootstrap.sh` as gzip-compressed cloud-init user data to fit the EC2 size limit. Reapply it only when the worker is idle and out of the controller config, because replacing the engine kills running jobs. A fleet's instances are replaced through the launch template, never reapplied in place. A shared engine listens on `127.0.0.1:1234` for SSM and `127.0.0.1:1235` for Tailscale.
 
 For direct Tailscale transport, set `tailscale_dns_suffix` to your MagicDNS domain and export `BUILDPOOL_TAILSCALE_DNS_SUFFIX` and `BUILDPOOL_TAILSCALE_CLIENT_ID` in the EC2 user data before the bootstrap runs. The client ID is the public identifier of a Tailscale OpenID Connect trust credential for the EC2 instance role. Enable AWS outbound web identity federation, scope the trust credential to that role and Auth Keys write for `tag:buildpool-worker`, and restrict the role's `sts:GetWebIdentityToken` to the audience `api.tailscale.com/<client-id>` and a duration of at most 300 seconds. Use IMDSv2 with a response hop limit of one. Launch each instance with its own Tailscale state.
 
 The bootstrap derives `buildpool-<instance-id>` from IMDSv2, enrolls through the instance role, and forwards tailnet TCP 1234 to the loopback Dagger port once the firewall and listener are ready. It checks the assigned name, tag, and forwarding configuration. Host TCP 1234 stays unused so stopping the endpoint service blocks new connections to Dagger. The worker keeps its identity on disk across stops and starts and can enroll again on boot if it needs login. If MagicDNS adds a suffix, free the expected name by removing or renaming the retired node, then rename the new node before retrying the endpoint service. Restrict the grant on `tag:buildpool-worker` to TCP 1234 from the controller. A tailnet peer with access to the Dagger engine has root-equivalent access on the worker. Omit both settings when provisioning a fresh SSM worker.
+
+### CPU and memory per EC2 slot
+
+Set `slot_resources = { cpus = 4, memory_mib = 7168 }` on a Linux AWS instance
+or fleet to give each leased slot a dedicated Dagger engine. Set
+`BUILDPOOL_SLOT_COUNT`, `BUILDPOOL_SLOT_CPUS` and `BUILDPOOL_SLOT_MEMORY_MIB` in the
+worker bootstrap environment to the same values as the controller profile.
+`BUILDPOOL_SLOT_COUNT` corresponds to `slots` on an instance and
+`slots_per_instance` on a fleet. The worker refuses configurations that exceed
+its CPU or memory capacity after reserving host resources. The defaults reserve
+one CPU and 1024 MiB, adjustable with `BUILDPOOL_HOST_RESERVE_CPUS` and
+`BUILDPOOL_HOST_RESERVE_MEMORY_MIB`.
+
+Linux cgroups enforce the slot's CPU affinity, CPU quota, and memory limit for
+the engine and its descendants. The limit includes engine overhead. Additional
+slots get persistent Dagger volumes of their own, while slot one retains the
+existing volume. Source reuse and worktree-specific writable caches work within
+each engine. Foreman and CI use the same command submission interface.
+
+Slots use consecutive ports starting at the configured worker `port` (1234 by
+default). Set `BUILDPOOL_SLOT_PORT` when using a different base. SSM forwards
+directly to those loopback ports. Tailscale Serve forwards the same consecutive
+tailnet ports to a separate loopback range 64 ports higher. Limit the tailnet
+grant to the controller and the configured range. Update the grant when moving
+ports. Reapplying the bootstrap requires the new loopback range to be outside
+the worker's previous public range. Existing workers that omit `slot_resources`
+continue to use their shared engine.
 
 ```sh
 buildpool --config buildpool.toml manage

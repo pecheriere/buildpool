@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    fmt,
     num::NonZeroU16,
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -70,6 +71,7 @@ pub(crate) struct SourceSettings<'a> {
     pub(crate) internal_paths: &'a [PathBuf],
     pub(crate) scoped_caches: &'a HashSet<String>,
     pub(crate) files: Option<&'a SourceFiles>,
+    pub(crate) mirror_worker: &'a str,
 }
 
 #[derive(serde::Deserialize)]
@@ -94,6 +96,59 @@ struct QueryResponse {
 #[derive(serde::Deserialize)]
 struct QueryError {
     message: String,
+    #[serde(default)]
+    path: Vec<Value>,
+    #[serde(default)]
+    extensions: Value,
+}
+
+impl fmt::Debug for QueryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Dagger query error")
+    }
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Dagger query failed: {}", self.message)
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+impl QueryError {
+    fn command_failure(&self, pointer: &str) -> Option<ExecResult> {
+        let (field, path) = self.path.split_last()?;
+        if !matches!(
+            field.as_str(),
+            Some("id" | "exitCode" | "stdout" | "stderr")
+        ) || !pointer
+            .strip_prefix('/')?
+            .split('/')
+            .map(Some)
+            .eq(path.iter().map(Value::as_str))
+            || self.extensions.get("_type")?.as_str()? != "EXEC_ERROR"
+        {
+            return None;
+        }
+        let exit_code = u8::try_from(self.extensions.get("exitCode")?.as_u64()?).ok()?;
+        (exit_code != 0).then(|| ExecResult {
+            id: String::new(),
+            exit_code,
+            stdout: self
+                .extensions
+                .get("stdout")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            stderr: self
+                .extensions
+                .get("stderr")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+        })
+    }
 }
 
 impl SessionClient {
@@ -144,8 +199,8 @@ impl SessionClient {
             .await
             .with_context(|| format!("reading Dagger response ({status})"))?;
         if let Some(errors) = response.errors {
-            if let Some(error) = errors.first() {
-                bail!("Dagger query failed: {}", error.message);
+            if let Some(error) = errors.into_iter().next() {
+                return Err(error.into());
             }
             bail!("Dagger query returned an empty errors list ({status})");
         }
@@ -272,9 +327,38 @@ impl Session {
             .map_err(|error| anyhow::anyhow!(self.authorization.redact(format!("{error:#}"))))
     }
 
-    pub(crate) async fn probe_isolation(&self, worker: &Worker) -> Result<()> {
-        let reply = self.probe(worker, &["sh", "-c", isolation::SCRIPT]).await?;
+    pub(crate) async fn probe_isolation(
+        &self,
+        worker: &Worker,
+        resources: Option<crate::SlotResources>,
+    ) -> Result<()> {
+        let cpus = resources
+            .map(|resources| resources.cpus.to_string())
+            .unwrap_or_default();
+        let reply = self
+            .probe(
+                worker,
+                &["sh", "-c", isolation::SCRIPT, "buildpool-probe", &cpus],
+            )
+            .await?;
         isolation::verify(&reply)
+    }
+
+    pub(crate) async fn verify_slot_profile(
+        &self,
+        slot: u16,
+        resources: crate::SlotResources,
+    ) -> Result<()> {
+        let expected = format!(
+            "buildpool-slot-{slot}-c{}-m{}",
+            resources.cpus, resources.memory_mib
+        );
+        let name: String = self.query("{ engine { name } }", "/engine/name").await?;
+        ensure!(
+            name == expected,
+            "worker engine did not advertise the expected slot, CPU and RAM allocation"
+        );
+        Ok(())
     }
 
     pub(crate) async fn probe_proxy(&self, worker: &Worker, egress: &Egress) -> Result<()> {
@@ -339,7 +423,6 @@ impl Session {
     async fn import_source(
         &self,
         job: &Job,
-        worker: &Worker,
         excludes: &[String],
         fields: &'static str,
         settings: &SourceSettings<'_>,
@@ -349,7 +432,7 @@ impl Session {
             let mirror_excludes = excludes.to_vec();
             match cache
                 .import(
-                    &worker.name,
+                    settings.mirror_worker,
                     &job.source,
                     settings.internal_paths,
                     job.exclude.clone(),
@@ -403,9 +486,7 @@ impl Session {
             "id"
         };
         let sync = Instant::now();
-        let source = self
-            .import_source(job, worker, &excludes, fields, &settings)
-            .await;
+        let source = self.import_source(job, &excludes, fields, &settings).await;
         timing.source_sync_ms = Some(milliseconds(sync.elapsed()));
         let (source, reused_source_path) = source?;
         timing.source_file_cache = reused_source_path;
@@ -540,9 +621,15 @@ impl Session {
         pointer.push_str("/withExec");
 
         let execution = Instant::now();
-        let result = self.query(&operations, &pointer).await;
+        let result = self.client.query(&operations, &pointer, &Value::Null).await;
         timing.execution_request_ms = Some(milliseconds(execution.elapsed()));
-        let result: ExecResult = result?;
+        let result: ExecResult = match result {
+            Ok(result) => result,
+            Err(error) => error
+                .downcast_ref::<QueryError>()
+                .and_then(|error| error.command_failure(&pointer))
+                .ok_or_else(|| anyhow::anyhow!(self.authorization.redact(format!("{error:#}"))))?,
+        };
         if result.exit_code == 0
             && let Some(output) = &job.output
         {
@@ -696,57 +783,4 @@ pub(crate) fn validate_paths(job: &Job) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{Json, Router, response::IntoResponse, routing::post};
-    use reqwest::{
-        StatusCode,
-        header::{HeaderMap, LOCATION},
-    };
-
-    #[tokio::test]
-    async fn session_http_matches_dagger_wire_format_and_keeps_errors() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
-        let app = Router::new().route(
-            "/query",
-            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-                assert_eq!(headers[AUTHORIZATION], "Basic dGVzdC10b2tlbjo=");
-                assert_eq!(body.get("variables"), Some(&Value::Null));
-                match body["query"].as_str().unwrap() {
-                    "{ result }" => Json(json!({"data": {"result": "ok"}})).into_response(),
-                    "{ failed }" => Json(json!({"data": {"failed": null}, "errors": [
-                        {"message": "engine error"}
-                    ]}))
-                    .into_response(),
-                    "{ redirect }" => {
-                        (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, "/other")]).into_response()
-                    }
-                    _ => panic!("unexpected query"),
-                }
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = SessionClient::new(&ConnectParams {
-            port,
-            session_token: "test-token".into(),
-        })
-        .unwrap();
-        let result: String = client
-            .query("{ result }", "/result", &Value::Null)
-            .await
-            .unwrap();
-        assert_eq!(result, "ok");
-        let graphql = client
-            .query::<Value>("{ failed }", "/failed", &Value::Null)
-            .await
-            .unwrap_err();
-        assert_eq!(graphql.to_string(), "Dagger query failed: engine error");
-        let redirect = client
-            .query::<Value>("{ redirect }", "/redirect", &Value::Null)
-            .await
-            .unwrap_err();
-        assert!(redirect.to_string().contains("unexpected redirect"));
-        server.abort();
-    }
-}
+mod tests;
