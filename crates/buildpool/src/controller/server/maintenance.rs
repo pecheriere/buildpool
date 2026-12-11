@@ -42,6 +42,7 @@ pub(super) fn router(state: App) -> Router<App> {
             put(pause_worker).delete(resume_worker),
         )
         .merge(worker_runtime::router())
+        .merge(super::fleet_runtime::router())
         .route_layer(middleware::from_fn_with_state(state, authorize))
 }
 

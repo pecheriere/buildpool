@@ -1,5 +1,5 @@
 use super::database::{Database, timestamp_ms};
-use crate::queue::now_ms;
+use crate::{fleet::FleetMembership, queue::now_ms};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
@@ -33,6 +33,16 @@ impl Database {
     }
 
     pub(crate) fn lease(&self, name: &str, count: u16, excluded: &[u16]) -> Result<Option<u16>> {
+        self.lease_for_worker(name, count, excluded, None)
+    }
+
+    pub(crate) fn lease_for_worker(
+        &self,
+        name: &str,
+        count: u16,
+        excluded: &[u16],
+        fleet: Option<&FleetMembership>,
+    ) -> Result<Option<u16>> {
         self.transaction(|tx| {
             let blocked: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1)
@@ -40,7 +50,7 @@ impl Database {
                  OR EXISTS(SELECT 1 FROM worker_maintenance WHERE worker=?1 AND paused_ms IS NOT NULL)",
                 [name], |row| row.get(0),
             )?;
-            if blocked { return Ok(None); }
+            if blocked || !super::fleet_runtime::eligible(tx, name, fleet)? { return Ok(None); }
             let mut stmt = tx.prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2")?;
             let occupied = stmt.query_map(params![name,count], |row| row.get::<_,u16>(0))?
                 .collect::<rusqlite::Result<HashSet<_>>>()?;

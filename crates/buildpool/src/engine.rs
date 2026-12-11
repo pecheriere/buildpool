@@ -110,6 +110,23 @@ impl Pool {
         &self.config.workers
     }
 
+    pub(crate) fn fleet_group_name(&self, fleet: &str) -> Option<&str> {
+        self.config
+            .aws
+            .as_ref()?
+            .fleets
+            .iter()
+            .find(|entry| entry.name == fleet)
+            .map(|entry| entry.group.as_str())
+    }
+
+    pub(crate) async fn fleet_group(&self, fleet: &str) -> Result<Option<(String, crate::aws::Group)>> {
+        let (Some(config), Some(group)) = (&self.config.aws, self.fleet_group_name(fleet)) else {
+            return Ok(None);
+        };
+        Ok(Some((group.to_owned(), self.aws(config).await.group(group).await?)))
+    }
+
     pub(crate) async fn knows_worker(&self, name: &str) -> Result<bool> {
         if self.workers().iter().any(|worker| worker.name == name) {
             return Ok(true);
