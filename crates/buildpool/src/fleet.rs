@@ -79,6 +79,20 @@ pub(crate) fn allows_on_demand(
     !spot_first || fallback_after_seconds.is_some_and(|delay| request.age_seconds() >= delay)
 }
 
+pub(crate) async fn contains_member(
+    config: &AwsConfig,
+    aws: &Aws,
+    instance_id: &str,
+) -> Result<bool> {
+    for fleet in &config.fleets {
+        let group = aws.group(&fleet.group).await?;
+        if group.members.iter().any(|member| member.id == instance_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 struct AwsView<'a> {
     instances: Vec<(&'a AwsInstance, InstanceState)>,
     fleets: Vec<(&'a AwsFleet, Group)>,
@@ -122,7 +136,12 @@ fn instance_available(instance: &AwsInstance, state: InstanceState, slots: &Slot
             }
             Ok(capacity.saturating_sub(slots.occupied(&worker)?))
         }
-        InstanceState::Starting | InstanceState::Stopped => Ok(capacity),
+        InstanceState::Starting | InstanceState::Stopped => {
+            if slots.worker_maintenance_paused(&instance_worker(instance).name)? {
+                return Ok(0);
+            }
+            Ok(capacity)
+        }
         InstanceState::Stopping | InstanceState::Gone => Ok(0),
     }
 }

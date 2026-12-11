@@ -80,6 +80,13 @@ impl Slots {
         }
     }
 
+    pub(crate) fn worker_maintenance_paused(&self, name: &str) -> Result<bool> {
+        match self {
+            Self::Files(_) => Ok(false),
+            Self::Sqlite(database) => database.worker_maintenance_paused(name),
+        }
+    }
+
     pub(crate) fn worker_flags(&self, name: &str) -> Result<(bool, bool)> {
         match self {
             Self::Files(dir) => Ok((

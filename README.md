@@ -45,6 +45,54 @@ The server reads source and Docker contexts from its own filesystem and writes e
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events. Command stdout and stderr are available when the result is ready.
 
+### Planned controller restarts
+
+Set a separate `BUILDPOOL_MAINTENANCE_TOKEN` on the controller and in the
+deployment supervisor. The token must have at least 24 printable
+non-whitespace characters. `buildpool maintenance status` reports the
+controller version, deployment generation, queued jobs, and active work.
+
+`buildpool maintenance pause GENERATION` blocks new claims while the
+controller continues accepting, reporting, and cancelling jobs. Wait for
+`safe_to_stop` before restarting the process. That field includes the slots
+still held by commands and exports. The replacement starts paused using the
+same database. Check its version and health, then use
+`buildpool maintenance resume GENERATION` to begin assigning queued jobs again.
+If the drain exceeds its window, resume the same generation on the existing
+process and let work continue.
+
+Use a strictly increasing positive generation for each new maintenance
+attempt. Retrying a pause or resume for the active operation is safe, and
+trying to resume a different generation returns a conflict. Time spent
+paused is excluded from the slot wait budget for jobs that stay queued.
+Automatic rollback requires a previous version that understands the same
+maintenance state and database layout.
+
+Use `buildpool maintenance worker-pause WORKER GENERATION` before maintenance
+on one worker. Managed EC2 worker names use `ec2-` followed by the instance ID.
+The pause blocks new leases and idle lifecycle actions. Use `worker-status` to
+wait until the worker is safe to stop. Verify its installed version, engine,
+isolation, and slot readiness before calling `worker-resume WORKER GENERATION`.
+The provider's independent drain flags survive a rollout resume.
+
+For a planned replacement, write the drained status's `generation` and
+`paused_since_ms` plus the original SQLite file's `database_device` and
+`database_inode` as a JSON object at the location configured by
+`serve --startup-pause-file`. While that file exists, the replacement only
+serves requests if the same database file contains that exact pause and has no
+active jobs or leases. Remove the file before reopening admission so a later
+restart can use the same database in normal operation.
+
+Controller clients can safely repeat a submission after a lost response.
+`POST /v1/submissions/workspace` and `POST /v1/submissions/storage` require an
+`Idempotency-Key` header. Use the same key and identical JSON request bytes on
+retry. A replay returns the original job ID, even after restart. A key bound to
+another request returns HTTP 409. `GET /v1/submissions/job/{key}` recovers the job
+without submitting work and returns JSON `null` for an unclaimed key.
+The CLI negotiates this support before a new
+submission and generates a key, or takes an explicit `--idempotency-key` for a
+caller that needs to retry across CLI invocations.
+
 SQLite retains the timestamps and outcome for every submitted job, including a cancellation before any worker was leased. A job can hold a slot while it is still `scheduling`. The controller sets `started_ms` after admission and before source sync on the first attempt that reaches that stage. Each recorded attempt has its own row with the worker, provider, market, outcome, and observed timings for queue, connection, AWS startup, source sync, environment setup, execution, and export. Timings and transfer bytes that cannot be observed are SQL `NULL`. An abrupt controller exit can leave the last attempt without its final timings.
 
 `buildpool jobs timings ID` separates time waiting for the controller to claim the job, time from claim to first start, and wall time after first start, including any retries. Active jobs show elapsed time in these broad phases. Individual phase durations become available when an attempt is recorded. The report shows the time before the selected connection and any attempt time left over after the recorded phases. Connection and network checks are part of admission. EC2 wake to ready can overlap them. Use `--json` for the full timing snapshot. Existing history supplies the job stages and combined connection time. New attempts also record Dagger session and network-check time separately.

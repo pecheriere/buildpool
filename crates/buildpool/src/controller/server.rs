@@ -1,6 +1,6 @@
 use super::{
     ControllerCapacity, ControllerConfig, Database, JobEvent, JobTimings, JobView, StorageResult,
-    Submission, database::Claimed,
+    database::Claimed,
 };
 use crate::{Attempt, ContainerSource, Pool, Stats, queue::Ticket};
 use anyhow::{Context, Result, ensure};
@@ -24,7 +24,7 @@ use std::{
     collections::{HashMap, VecDeque},
     convert::Infallible,
     net::SocketAddr,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -32,6 +32,9 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
+
+mod maintenance;
+mod submission;
 
 pub struct ServeOptions {
     pub address: SocketAddr,
@@ -43,6 +46,16 @@ pub struct ServeOptions {
     pub max_in_flight: NonZeroUsize,
 }
 
+/// Persisted pause that must exist before a replacement can start serving.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartupPause {
+    pub generation: NonZeroU32,
+    pub paused_since_ms: i64,
+    pub database_device: u64,
+    pub database_inode: u64,
+}
+
 struct StateData {
     database: Database,
     root: PathBuf,
@@ -50,6 +63,7 @@ struct StateData {
     pool: RwLock<Arc<Pool>>,
     max_in_flight: Mutex<NonZeroUsize>,
     token: String,
+    maintenance_token: Option<String>,
     shutdown: CancellationToken,
     active: Mutex<HashMap<i64, CancellationToken>>,
 }
@@ -57,6 +71,31 @@ struct StateData {
 type App = Arc<StateData>;
 
 pub async fn serve(options: ServeOptions) -> Result<()> {
+    serve_with_maintenance(options, None).await
+}
+
+/// Serve the controller with a separate credential for deployment maintenance.
+pub async fn serve_with_maintenance(
+    options: ServeOptions,
+    maintenance_token: Option<String>,
+) -> Result<()> {
+    serve_controller(options, maintenance_token, None).await
+}
+
+/// Start a replacement only with the expected drain still recorded in its database.
+pub async fn serve_with_startup_pause(
+    options: ServeOptions,
+    maintenance_token: String,
+    pause: StartupPause,
+) -> Result<()> {
+    serve_controller(options, Some(maintenance_token), Some(pause)).await
+}
+
+async fn serve_controller(
+    options: ServeOptions,
+    maintenance_token: Option<String>,
+    startup_pause: Option<StartupPause>,
+) -> Result<()> {
     ensure!(
         options.address.ip().is_loopback(),
         "controller must bind to a loopback address"
@@ -65,6 +104,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
         options.token.len() >= 24 && options.token.bytes().all(|byte| byte.is_ascii_graphic()),
         "BUILDPOOL_API_TOKEN must contain at least 24 printable non-whitespace characters"
     );
+    maintenance::validate_token(&options.token, maintenance_token.as_deref())?;
     let root = options
         .workspace_root
         .canonicalize()
@@ -75,7 +115,12 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
     );
     let listener = tokio::net::TcpListener::bind(options.address).await?;
     let address = listener.local_addr()?;
-    let database = Database::open(&options.database, &options.initial_config)?;
+    let database = match startup_pause {
+        Some(pause) => {
+            Database::open_for_startup(&options.database, &options.initial_config, pause)?
+        }
+        None => Database::open(&options.database, &options.initial_config)?,
+    };
     let config = database.config()?;
     let max_in_flight = database.max_in_flight()?.unwrap_or(options.max_in_flight);
     let state = Arc::new(StateData {
@@ -90,6 +135,7 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
         root,
         dagger: options.dagger,
         token: options.token,
+        maintenance_token,
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     });
@@ -126,8 +172,21 @@ pub async fn serve(options: ServeOptions) -> Result<()> {
 
 fn router(state: App) -> Router {
     Router::new()
-        .route("/v1/jobs", get(list_jobs).post(submit))
-        .route("/v1/storage-jobs", axum::routing::post(submit_storage))
+        .route("/v1/jobs", get(list_jobs).post(submission::submit))
+        .route(
+            "/v1/storage-jobs",
+            axum::routing::post(submission::submit_storage),
+        )
+        .route("/v1/submissions", get(submission::supports_replay))
+        .route("/v1/submissions/job/{key}", get(submission::lookup))
+        .route(
+            "/v1/submissions/workspace",
+            axum::routing::post(submission::submit_keyed),
+        )
+        .route(
+            "/v1/submissions/storage",
+            axum::routing::post(submission::submit_storage_keyed),
+        )
         .route("/v1/jobs/{id}", get(get_job).delete(cancel))
         .route("/v1/jobs/{id}/result", get(get_result))
         .route("/v1/jobs/{id}/events", get(events))
@@ -137,6 +196,7 @@ fn router(state: App) -> Router {
         .route("/v1/config", get(get_config).put(put_config))
         .route("/v1/capacity", get(get_capacity).put(put_capacity))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .merge(maintenance::router(state.clone()))
         .with_state(state)
 }
 
@@ -150,22 +210,29 @@ async fn wait_signal() -> Result<()> {
 }
 
 async fn authorize(State(state): State<App>, request: Request, next: Next) -> Response {
-    let accepted = request
+    if token_matches(&request, &state.token) {
+        next.run(request).await
+    } else {
+        authentication_required()
+    }
+}
+
+fn token_matches(request: &Request, expected: &str) -> bool {
+    request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|header| header.strip_prefix("Bearer "))
-        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(state.token.as_bytes())));
-    if accepted {
-        next.run(request).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
-            Json(serde_json::json!({"error":"controller authentication required"})),
-        )
-            .into_response()
-    }
+        .is_some_and(|token| bool::from(token.as_bytes().ct_eq(expected.as_bytes())))
+}
+
+fn authentication_required() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(axum::http::header::WWW_AUTHENTICATE, "Bearer")],
+        Json(serde_json::json!({"error":"controller authentication required"})),
+    )
+        .into_response()
 }
 
 struct ApiError(StatusCode, String);
@@ -252,56 +319,6 @@ fn prepare(state: &StateData, pool: &Pool, submission: &mut super::StoredSubmiss
         }
     }
     Ok(())
-}
-
-async fn submit(
-    State(state): State<App>,
-    body: Result<Json<Submission>, JsonRejection>,
-) -> ApiResult<(StatusCode, Json<JobView>)> {
-    let Json(spec) = body.map_err(rejected)?;
-    enqueue(&state, spec.into()).await
-}
-
-async fn submit_storage(
-    State(state): State<App>,
-    body: Result<Json<super::StorageSubmission>, JsonRejection>,
-) -> ApiResult<(StatusCode, Json<JobView>)> {
-    let Json(spec) = body.map_err(rejected)?;
-    let job = spec.job;
-    enqueue(
-        &state,
-        super::StoredSubmission {
-            job: crate::Job {
-                source: state.root.clone(),
-                container: job.container,
-                argv: job.argv,
-                env: job.env,
-                exclude: job.exclude,
-                caches: job.caches,
-                output: None,
-                fresh: job.fresh,
-                network: job.network,
-            },
-            options: spec.options,
-            storage: Some(super::protocol::StoredStorage {
-                source: job.source,
-                output: job.output,
-            }),
-        },
-    )
-    .await
-}
-
-async fn enqueue(
-    state: &StateData,
-    mut spec: super::StoredSubmission,
-) -> ApiResult<(StatusCode, Json<JobView>)> {
-    let pool = state.pool.read().await;
-    pool.apply_queue_policy(&mut spec.options);
-    prepare(state, &pool, &mut spec).map_err(invalid)?;
-    let request = pool.request(&spec.options);
-    let job = state.database.enqueue(&spec, &request)?;
-    Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
 #[derive(Deserialize)]
@@ -553,7 +570,12 @@ async fn execute(state: App, mut claim: Claimed, cancel: CancellationToken) -> R
                 pool.storage_transfer(&storage.source, storage.output.as_ref(), &claim.job.options)
             })
             .transpose()?;
-        let ticket = Ticket::managed(state.database.clone(), claim.id, claim.request);
+        let ticket = Ticket::managed(
+            state.database.clone(),
+            claim.id,
+            claim.request,
+            claim.paused_queue_ms,
+        );
         pool.run_ticket(claim.job.job, claim.job.options, &ticket, &cancel, transfer)
             .await
     }
@@ -591,6 +613,7 @@ async fn reconcile(state: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod idempotency;
     mod storage;
 
     const CONFIG: &str = r#"default_platform = "linux/amd64"
@@ -620,10 +643,15 @@ slots = 1"#;
             pool: RwLock::new(Arc::new(pool)),
             max_in_flight: Mutex::new(max_in_flight),
             token: TOKEN.into(),
+            maintenance_token: Some(MAINTENANCE_TOKEN.into()),
             shutdown: CancellationToken::new(),
             active: Mutex::new(HashMap::new()),
         })
     }
+
+    const MAINTENANCE_TOKEN: &str = "maintenance-test-token-with-enough-characters";
+
+    mod maintenance;
 
     async fn send(method: reqwest::Method, path: &str, body: &str) -> (StatusCode, String) {
         let dir = tempfile::tempdir().unwrap();
@@ -636,22 +664,46 @@ slots = 1"#;
         path: &str,
         body: &str,
     ) -> (StatusCode, String) {
+        send_with_token(state, method, path, body, TOKEN).await
+    }
+
+    async fn send_with_token(
+        state: App,
+        method: reqwest::Method,
+        path: &str,
+        body: &str,
+        token: &str,
+    ) -> (StatusCode, String) {
+        send_request(state, method, path, body, token, None).await
+    }
+
+    async fn send_request(
+        state: App,
+        method: reqwest::Method,
+        path: &str,
+        body: &str,
+        token: &str,
+        key: Option<&str>,
+    ) -> (StatusCode, String) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             axum::serve(listener, router(state)).await.unwrap();
         });
-        let response = reqwest::Client::builder()
+        let request = reqwest::Client::builder()
             .no_proxy()
             .build()
             .unwrap()
             .request(method, format!("http://{address}{path}"))
-            .bearer_auth(TOKEN)
+            .bearer_auth(token)
             .header("content-type", "application/json")
-            .body(body.to_owned())
-            .send()
-            .await
-            .unwrap();
+            .body(body.to_owned());
+        let request = if let Some(key) = key {
+            request.header("idempotency-key", key)
+        } else {
+            request
+        };
+        let response = request.send().await.unwrap();
         let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
         let text = response.text().await.unwrap();
         server.abort();
