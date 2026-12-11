@@ -1,4 +1,7 @@
-use super::{CONFIG, MAINTENANCE_TOKEN, claim_with_capacity, send_to, send_with_token, test_state};
+use super::{
+    CONFIG, MAINTENANCE_TOKEN, claim_with_capacity, send_to, send_with_token, test_state,
+    test_state_with_config,
+};
 use crate::{
     JobResult,
     controller::{ControllerMaintenance, Database, JobView, StartupPause, StorageResult},
@@ -9,6 +12,39 @@ use std::{num::NonZeroU32, os::unix::fs::MetadataExt};
 
 mod worker;
 mod worker_runtime;
+
+#[tokio::test]
+async fn fleet_retirement_status_is_scoped_to_maintenance_and_the_requested_fences_bp_dwb_3_7() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        r#"{CONFIG}
+[aws]
+region = "us-east-2"
+[[aws.fleets]]
+name = "fleet"
+group = "fleet-group"
+market = "on-demand"
+platform = "linux/amd64"
+slots_per_instance = 1
+max_instances = 2
+"#
+    );
+    let state = test_state_with_config(dir.path(), &config);
+    let path = "/v1/maintenance/fleets/fleet/6/retire/i-00000001?worker_generation=9";
+    assert_eq!(
+        send_to(state.clone(), Method::GET, path, "").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, body) = send_with_token(state, Method::GET, path, "", MAINTENANCE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::json!({
+            "generation": 6, "instance_id": "i-00000001", "worker_generation": 9,
+            "definitively_rejected": false,
+        })
+    );
+}
 
 #[test]
 fn replacement_requires_the_exact_drained_database_before_recovery_bp_dwb_2() {

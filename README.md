@@ -118,6 +118,27 @@ sending `{"outcome":"activate"}` or `{"outcome":"rollback"}` to
 an incompatible worker holds a lease. Enrolling a fleet requires a controller
 version that understands fleet verification on subsequent restarts.
 
+The controller exposes its replacement capability after fleet enrollment.
+During a transition, the private executor can reserve one spare through
+`POST /{generation}/capacity` with `{"reserve":true}`. The ordinary
+reconciler owns the capacity increase and never exceeds the existing
+fleet ceiling. A retirement request to `POST /{generation}/retire/{instance-id}`
+requires the exact `worker_generation` of the drained member and a
+`spare_instance_id` with verified readiness in the same fleet. The
+controller journals and rechecks that intent before retiring the member
+without reducing desired capacity. Release the reservation with
+`{"reserve":false}` after the transition settles.
+
+Retirement uses a fresh fleet observation while holding the spare worker
+gate. A definitive AWS rejection of the first request allows verified
+rollback and suppresses unattended retries of that intent. A lost or
+ambiguous response keeps the worker fenced while reconciliation checks the
+same instance.
+
+`GET /{generation}/retire/{instance-id}?worker_generation=...` reports
+`definitively_rejected` for the exact fleet and worker generations.
+The status remains available while the fleet has no ready spare.
+
 For a planned replacement, write the drained status's `generation` and
 `paused_since_ms` plus the original SQLite file's `database_device` and
 `database_inode` as a JSON object at the location configured by

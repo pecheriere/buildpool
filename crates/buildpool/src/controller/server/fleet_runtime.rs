@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -20,6 +20,10 @@ pub(super) fn router() -> Router<App> {
     Router::new()
         .route("/v1/maintenance/fleets/{fleet}", get(status))
         .route(
+            "/v1/maintenance/fleets/{fleet}/capabilities",
+            get(capabilities),
+        )
+        .route(
             "/v1/maintenance/fleets/{fleet}/{generation}",
             put(begin).post(finish).layer(DefaultBodyLimit::max(1024)),
         )
@@ -27,6 +31,125 @@ pub(super) fn router() -> Router<App> {
             "/v1/maintenance/fleets/{fleet}/{generation}/members/{instance}",
             post(approve).layer(DefaultBodyLimit::max(1024)),
         )
+        .route(
+            "/v1/maintenance/fleets/{fleet}/{generation}/capacity",
+            post(capacity).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/v1/maintenance/fleets/{fleet}/{generation}/retire/{instance}",
+            get(retirement_status)
+                .post(retirement)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+}
+
+async fn capabilities(
+    State(state): State<App>,
+    Path(fleet): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    validate_name(&fleet)?;
+    let pool = state.pool.read().await;
+    let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
+    if state.database.fleet_runtime_status(&name)?.is_none() || !group.counts_instances {
+        return Err(unknown());
+    }
+    Ok(Json(serde_json::json!({
+        "controller_owned_replacement": true,
+        "retirement_status": true
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapacityRequest {
+    reserve: bool,
+}
+
+async fn capacity(
+    State(state): State<App>,
+    Path((fleet, generation)): Path<(String, NonZeroU32)>,
+    input: Result<Json<CapacityRequest>, JsonRejection>,
+) -> ApiResult<Json<serde_json::Value>> {
+    validate_name(&fleet)?;
+    let Json(request) = input.map_err(rejected)?;
+    let pool = state.pool.read().await;
+    let maximum = pool.fleet_capacity_limit(&fleet).ok_or_else(unknown)?;
+    let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
+    let reserved = state.database.reserve_fleet_capacity(
+        &name,
+        generation,
+        request.reserve,
+        &group,
+        maximum,
+    )?;
+    Ok(Json(
+        serde_json::json!({"generation":generation,"reserved":reserved}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetirementRequest {
+    worker_generation: NonZeroU32,
+    spare_instance_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetirementStatusQuery {
+    worker_generation: NonZeroU32,
+}
+
+async fn retirement_status(
+    State(state): State<App>,
+    Path((fleet, generation, instance)): Path<(String, NonZeroU32, String)>,
+    Query(query): Query<RetirementStatusQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    validate_name(&fleet)?;
+    if !instance_id(&instance) {
+        return Err(invalid("invalid fleet retirement instance ID"));
+    }
+    let pool = state.pool.read().await;
+    let group = pool.fleet_group_name(&fleet).ok_or_else(unknown)?;
+    let rejected = state.database.fleet_retirement_rejected(
+        group,
+        generation,
+        &instance,
+        query.worker_generation,
+    )?;
+    Ok(Json(serde_json::json!({
+        "generation": generation,
+        "instance_id": instance,
+        "worker_generation": query.worker_generation,
+        "definitively_rejected": rejected,
+    })))
+}
+
+async fn retirement(
+    State(state): State<App>,
+    Path((fleet, generation, instance)): Path<(String, NonZeroU32, String)>,
+    input: Result<Json<RetirementRequest>, JsonRejection>,
+) -> ApiResult<Json<serde_json::Value>> {
+    validate_name(&fleet)?;
+    let Json(request) = input.map_err(rejected)?;
+    if !instance_id(&instance) || !instance_id(&request.spare_instance_id) {
+        return Err(invalid("invalid fleet retirement instance ID"));
+    }
+    let pool = state.pool.read().await;
+    let maximum = pool.fleet_capacity_limit(&fleet).ok_or_else(unknown)?;
+    let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
+    let requested = group.desired <= maximum
+        && state.database.request_fleet_retirement(
+            &name,
+            generation,
+            &group,
+            &instance,
+            request.worker_generation,
+            &request.spare_instance_id,
+        )?;
+    Ok(Json(serde_json::json!({
+        "generation":generation, "instance_id":instance, "retirement_requested":requested
+    })))
 }
 
 async fn status(

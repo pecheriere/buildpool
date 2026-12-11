@@ -1,14 +1,17 @@
 use crate::{
     Market, Provider, SlotResources, Worker,
-    aws::{Aws, Group, InstanceState, LaunchTemplate},
+    aws::{Aws, Group, InstanceState, LaunchTemplate, RetirementRequestOutcome},
     config::{AwsConfig, AwsFleet, AwsInstance},
+    controller::Retirement,
     queue::{Request, now_ms},
     slots::Slots,
 };
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{future::Future, time::Duration};
+
+pub(crate) const RECONCILE_GATE: &str = ".fleet-reconcile";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Candidate {
@@ -325,7 +328,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
         return Ok(inventory);
     }
-    let Some(_guard) = slots.exclusive(".fleet-reconcile")? else {
+    let Some(_guard) = slots.exclusive(RECONCILE_GATE)? else {
         return Ok(
             if now_ms().saturating_sub(inventory.refreshed_ms) <= 20_000 {
                 inventory
@@ -433,19 +436,34 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         }
     }
     for (i, (fleet, group)) in view.fleets.iter().enumerate() {
+        let replacement = slots.fleet_replacement(&fleet.group, group)?;
         let demand = &fleet_demand[i];
-        let desired =
-            capacities[i].scale_target(demand.count, demand.oldest, fleet.scale_after_seconds);
+        let desired = capacities[i]
+            .scale_target(demand.count, demand.oldest, fleet.scale_after_seconds)
+            .max(replacement.minimum_desired(capacities[i].ceiling));
         let scaling_out = desired > group.desired;
         if scaling_out {
             let requested = now_ms();
             aws.resize(&fleet.group, desired).await?;
             slots.save_state(&format!("capacity-{}", fleet.name), &requested)?;
         }
+        if !scaling_out && let Some(intent) = &replacement.retirement {
+            dispatch_replacement(
+                slots,
+                &fleet.group,
+                u32::from(fleet.max_instances.get()),
+                intent,
+                aws.group(&fleet.group),
+                aws.retire_for_replacement(&intent.instance),
+            )
+            .await?;
+        }
+        let allow_idle_retirement = replacement.allows_idle_retirement();
         let mut removed = false;
         for member in group.members.iter().filter(|member| member.in_service) {
             let worker = fleet_worker(fleet, &member.id);
             if !scaling_out
+                && allow_idle_retirement
                 && !removed
                 && group.desired > group.min
                 && retire_idle(slots, &worker, fleet.idle_seconds, &requests, |request| {
@@ -492,6 +510,42 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
     };
     slots.save_state("aws-inventory.json", &inventory)?;
     Ok(inventory)
+}
+
+// The caller holds RECONCILE_GATE. Recheck AWS while the spare is also fenced.
+pub(crate) async fn dispatch_replacement(
+    slots: &Slots,
+    group: &str,
+    configured_max: u32,
+    intent: &Retirement,
+    observe: impl Future<Output = Result<Group>>,
+    retire: impl Future<Output = Result<RetirementRequestOutcome>>,
+) -> Result<()> {
+    if intent.definitively_rejected {
+        return Ok(());
+    }
+    let Some(_spare_gate) = slots.exclusive(&format!("ec2-{}", intent.spare_instance))? else {
+        return Ok(());
+    };
+    let actual = observe.await?;
+    let ceiling = actual.max.min(configured_max);
+    if actual.min <= ceiling
+        && actual.desired <= ceiling
+        && let Some(attempt) = slots.start_replacement_request(
+            group,
+            &actual,
+            intent,
+            i64::try_from(now_ms()).unwrap_or(i64::MAX),
+        )?
+    {
+        match retire.await? {
+            RetirementRequestOutcome::Accepted => {}
+            RetirementRequestOutcome::Rejected => {
+                slots.reject_replacement_request(group, intent, attempt)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn retire_idle(
@@ -645,6 +699,7 @@ max_instances = 1"#,
                             min: 0,
                             max: 1,
                             members: vec![],
+                            counts_instances: true,
                         },
                     )
                 })
