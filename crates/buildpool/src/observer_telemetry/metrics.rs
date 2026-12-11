@@ -104,14 +104,7 @@ pub(super) struct Series {
 }
 
 pub(super) fn parse_timestamp(value: &str) -> Option<i64> {
-    let normalized;
-    let value = if let Some(utc) = value.strip_suffix("+00:00") {
-        normalized = format!("{utc}Z");
-        &normalized
-    } else {
-        value
-    };
-    DateTime::from_str(value, DateTimeFormat::DateTime)
+    DateTime::from_str(value, DateTimeFormat::DateTimeWithOffset)
         .ok()?
         .to_millis()
         .ok()
