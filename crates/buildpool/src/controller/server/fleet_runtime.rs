@@ -19,7 +19,10 @@ use std::num::NonZeroU32;
 pub(super) fn router() -> Router<App> {
     Router::new()
         .route("/v1/maintenance/fleets/{fleet}", get(status))
-        .route("/v1/maintenance/fleets/{fleet}/capabilities", get(capabilities))
+        .route(
+            "/v1/maintenance/fleets/{fleet}/capabilities",
+            get(capabilities),
+        )
         .route(
             "/v1/maintenance/fleets/{fleet}/{generation}",
             put(begin).post(finish).layer(DefaultBodyLimit::max(1024)),
@@ -48,7 +51,9 @@ async fn capabilities(
     if state.database.fleet_runtime_status(&name)?.is_none() || !group.counts_instances {
         return Err(unknown());
     }
-    Ok(Json(serde_json::json!({"controller_owned_replacement": true})))
+    Ok(Json(
+        serde_json::json!({"controller_owned_replacement": true}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -68,9 +73,15 @@ async fn capacity(
     let maximum = pool.fleet_capacity_limit(&fleet).ok_or_else(unknown)?;
     let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
     let reserved = state.database.reserve_fleet_capacity(
-        &name, generation, request.reserve, &group, maximum,
+        &name,
+        generation,
+        request.reserve,
+        &group,
+        maximum,
     )?;
-    Ok(Json(serde_json::json!({"generation":generation,"reserved":reserved})))
+    Ok(Json(
+        serde_json::json!({"generation":generation,"reserved":reserved}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -93,9 +104,15 @@ async fn retirement(
     let pool = state.pool.read().await;
     let maximum = pool.fleet_capacity_limit(&fleet).ok_or_else(unknown)?;
     let (name, group) = pool.fleet_group(&fleet).await?.ok_or_else(unknown)?;
-    let requested = group.desired <= maximum && state.database.request_fleet_retirement(
-        &name, generation, &group, &instance, request.worker_generation, &request.spare_instance_id,
-    )?;
+    let requested = group.desired <= maximum
+        && state.database.request_fleet_retirement(
+            &name,
+            generation,
+            &group,
+            &instance,
+            request.worker_generation,
+            &request.spare_instance_id,
+        )?;
     Ok(Json(serde_json::json!({
         "generation":generation, "instance_id":instance, "retirement_requested":requested
     })))

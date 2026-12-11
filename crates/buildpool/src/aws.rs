@@ -204,11 +204,16 @@ impl Aws {
                 .context("missing ASG maximum size")?
                 .try_into()?,
             members,
-            counts_instances: group.mixed_instances_policy()
+            counts_instances: group
+                .mixed_instances_policy()
                 .and_then(|mixed| mixed.launch_template())
-                .is_none_or(|template| template.overrides().iter().all(|overrides| {
-                    overrides.weighted_capacity().is_none_or(|weight| weight == "1")
-                })),
+                .is_none_or(|template| {
+                    template.overrides().iter().all(|overrides| {
+                        overrides
+                            .weighted_capacity()
+                            .is_none_or(|weight| weight == "1")
+                    })
+                }),
         })
     }
 

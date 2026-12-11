@@ -1,6 +1,9 @@
 use crate::{
-    Worker, aws::{Group, Member}, controller::{Database, Replacement, Retirement},
-    fleet::FleetMembership, queue::Request,
+    Worker,
+    aws::{Group, Member},
+    controller::{Database, Replacement, Retirement},
+    fleet::FleetMembership,
+    queue::Request,
 };
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -274,7 +277,9 @@ impl Slots {
     ) -> Result<bool> {
         match self {
             Self::Files(_) => Ok(false),
-            Self::Sqlite(database) => database.start_replacement_request(group, actual, intent, now),
+            Self::Sqlite(database) => {
+                database.start_replacement_request(group, actual, intent, now)
+            }
         }
     }
 

@@ -437,9 +437,9 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
     for (i, (fleet, group)) in view.fleets.iter().enumerate() {
         let replacement = slots.fleet_replacement(&fleet.group, group)?;
         let demand = &fleet_demand[i];
-        let desired =
-            capacities[i].scale_target(demand.count, demand.oldest, fleet.scale_after_seconds)
-                .max(replacement.minimum_desired(capacities[i].ceiling));
+        let desired = capacities[i]
+            .scale_target(demand.count, demand.oldest, fleet.scale_after_seconds)
+            .max(replacement.minimum_desired(capacities[i].ceiling));
         let scaling_out = desired > group.desired;
         if scaling_out {
             let requested = now_ms();
@@ -451,7 +451,10 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             && let Some(intent) = &replacement.retirement
             && let Some(_spare_gate) = slots.exclusive(&format!("ec2-{}", intent.spare_instance))?
             && slots.start_replacement_request(
-                &fleet.group, group, intent, i64::try_from(now_ms()).unwrap_or(i64::MAX),
+                &fleet.group,
+                group,
+                intent,
+                i64::try_from(now_ms()).unwrap_or(i64::MAX),
             )?
         {
             aws.retire_for_replacement(&intent.instance).await?;

@@ -1,5 +1,8 @@
 use super::{Database, fleet_runtime};
-use crate::{aws::{Group, Member}, fleet::RECONCILE_GATE};
+use crate::{
+    aws::{Group, Member},
+    fleet::RECONCILE_GATE,
+};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::num::NonZeroU32;
@@ -84,7 +87,12 @@ fn approved(conn: &Connection, group: &str, member: &Member) -> Result<Option<St
              AND NOT EXISTS(SELECT 1 FROM worker_runtime_rollout
                  WHERE worker=member.worker AND observed_runtime_sha256 IS NOT NULL
                    AND observed_runtime_sha256 IS NOT member.approved_sha256)",
-            params![group, format!("ec2-{}", member.id), template.id, template.version],
+            params![
+                group,
+                format!("ec2-{}", member.id),
+                template.id,
+                template.version
+            ],
             |row| row.get(0),
         )
         .optional()?)
@@ -100,12 +108,21 @@ fn can_retire(conn: &Connection, group: &str, actual: &Group, intent: &Retiremen
     if policy.generation != intent.generation || policy.settled_runtime_sha256.is_some() {
         return Ok(false);
     }
-    let retired = actual.members.iter().find(|member| member.id == intent.instance);
-    let spare = actual.members.iter().find(|member| member.id == intent.spare_instance);
+    let retired = actual
+        .members
+        .iter()
+        .find(|member| member.id == intent.instance);
+    let spare = actual
+        .members
+        .iter()
+        .find(|member| member.id == intent.spare_instance);
     let (Some(retired), Some(spare)) = (retired, spare) else {
         return Ok(false);
     };
-    let (Some(previous), Some(replacement)) = (approved(conn, group, retired)?, approved(conn, group, spare)?) else {
+    let (Some(previous), Some(replacement)) = (
+        approved(conn, group, retired)?,
+        approved(conn, group, spare)?,
+    ) else {
         return Ok(false);
     };
     if previous == replacement || !policy.allows(&previous) || !policy.allows(&replacement) {
@@ -130,7 +147,11 @@ fn can_retire(conn: &Connection, group: &str, actual: &Group, intent: &Retiremen
         return Ok(false);
     }
     let mut healthy = 0;
-    for member in actual.members.iter().filter(|member| member.id != intent.instance) {
+    for member in actual
+        .members
+        .iter()
+        .filter(|member| member.id != intent.instance)
+    {
         let worker = format!("ec2-{}", member.id);
         let serving: bool = conn.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM workers WHERE name=?1 AND (draining OR retiring))
@@ -304,7 +325,11 @@ impl Database {
                    AND (last_request_ms IS NULL OR last_request_ms<=?4-30000)
                    AND spare_instance=?5 AND worker_generation=?6",
                 params![
-                    group, intent.instance, intent.generation, now, intent.spare_instance,
+                    group,
+                    intent.instance,
+                    intent.generation,
+                    now,
+                    intent.spare_instance,
                     intent.worker_generation,
                 ],
             )? == 1)
