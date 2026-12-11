@@ -1,4 +1,4 @@
-use super::{ApiError, ApiResult, App, StateData, invalid, prepare, rejected};
+use super::{ApiError, ApiResult, App, StateData, invalid, prepare, rejected, signal_cancellation};
 use crate::{
     Job,
     controller::{
@@ -39,13 +39,18 @@ pub(super) async fn lookup(
     State(state): State<App>,
     Path(key): Path<String>,
 ) -> ApiResult<Json<Option<JobView>>> {
-    if !valid_submission_key(&key) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "invalid idempotency key".into(),
-        ));
+    Ok(Json(state.database.submission_by_key(path_key(&key)?)?))
+}
+
+pub(super) async fn cancel(
+    State(state): State<App>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Option<JobView>>> {
+    let job = state.database.cancel_submission(path_key(&key)?)?;
+    if let Some(job) = &job {
+        signal_cancellation(&state, job)?;
     }
-    Ok(Json(state.database.submission_by_key(&key)?))
+    Ok(Json(job))
 }
 
 pub(super) async fn submit_keyed(
@@ -89,6 +94,7 @@ async fn enqueue_keyed<T: serde::de::DeserializeOwned>(
     match state.database.submission(&key)? {
         Replay::Accepted(job) => return Ok((StatusCode::OK, Json(job))),
         Replay::Conflict => return Err(conflict()),
+        Replay::Cancelled => return Err(cancelled()),
         Replay::Unseen => {}
     }
     let Json(spec) = Json::<T>::from_bytes(&body).map_err(rejected)?;
@@ -131,12 +137,19 @@ fn key(headers: &HeaderMap, kind: &str, body: &[u8]) -> ApiResult<SubmissionKey>
         .ok()
         .filter(|value| valid_submission_key(value));
     let Some(value) = candidate.filter(|_| values.next().is_none()) else {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "invalid idempotency key".into(),
-        ));
+        return Err(invalid_key());
     };
     Ok(SubmissionKey::new(value.into(), kind, body))
+}
+
+fn path_key(key: &str) -> ApiResult<&str> {
+    valid_submission_key(key)
+        .then_some(key)
+        .ok_or_else(invalid_key)
+}
+
+fn invalid_key() -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, "invalid idempotency key".into())
 }
 
 fn conflict() -> ApiError {
@@ -144,6 +157,10 @@ fn conflict() -> ApiError {
         StatusCode::CONFLICT,
         "idempotency key already belongs to a different submission".into(),
     )
+}
+
+fn cancelled() -> ApiError {
+    ApiError(StatusCode::GONE, "submission key was cancelled".into())
 }
 
 async fn enqueue(
@@ -160,6 +177,7 @@ async fn enqueue(
             Enqueue::Created(job) => Ok((StatusCode::ACCEPTED, Json(job))),
             Enqueue::Existing(job) => Ok((StatusCode::OK, Json(job))),
             Enqueue::Conflict => Err(conflict()),
+            Enqueue::Cancelled => Err(cancelled()),
         }
     } else {
         Ok((

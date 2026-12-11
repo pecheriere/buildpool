@@ -201,7 +201,10 @@ fn router(state: App) -> Router {
             axum::routing::post(submission::submit_storage),
         )
         .route("/v1/submissions", get(submission::supports_replay))
-        .route("/v1/submissions/job/{key}", get(submission::lookup))
+        .route(
+            "/v1/submissions/job/{key}",
+            get(submission::lookup).delete(submission::cancel),
+        )
         .route(
             "/v1/submissions/workspace",
             axum::routing::post(submission::submit_keyed),
@@ -384,12 +387,17 @@ async fn get_result(
 
 async fn cancel(State(state): State<App>, Path(id): Path<i64>) -> ApiResult<Json<JobView>> {
     let job = state.database.cancel(id)?.ok_or_else(not_found)?;
+    signal_cancellation(&state, &job)?;
+    Ok(Json(job))
+}
+
+fn signal_cancellation(state: &StateData, job: &JobView) -> ApiResult<()> {
     if job.status == "cancelling"
-        && let Some(cancel) = state.active.lock().map_err(|_| unavailable())?.get(&id)
+        && let Some(cancel) = state.active.lock().map_err(|_| unavailable())?.get(&job.id)
     {
         cancel.cancel();
     }
-    Ok(Json(job))
+    Ok(())
 }
 
 fn unavailable() -> ApiError {

@@ -189,11 +189,6 @@ WHEN OLD.paused_ms IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'worker runtime still needs a readiness observation');
 END;
-CREATE TABLE IF NOT EXISTS job_submissions (
-    key TEXT PRIMARY KEY,
-    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
-    job_id INTEGER NOT NULL REFERENCES jobs(id)
-);
 "#;
 
 pub(super) fn timestamp_ms(value: u64) -> i64 {
@@ -344,6 +339,7 @@ impl Database {
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(version <= 2, "database uses a newer schema version");
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(submission::SCHEMA)?;
         conn.execute_batch(super::fleet_runtime::SCHEMA)?;
         conn.execute_batch(super::fleet_replacement::SCHEMA)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -634,40 +630,6 @@ impl Database {
         })?;
         self.notify().notify_waiters();
         Ok(())
-    }
-
-    pub(crate) fn cancel(&self, id: i64) -> Result<Option<JobView>> {
-        let view = self.transaction(|tx| {
-            let status: Option<String> = tx
-                .query_row("SELECT status FROM jobs WHERE id=?1", [id], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            let Some(status) = status else {
-                return Ok(None);
-            };
-            match status.as_str() {
-                "queued" => {
-                    tx.execute(
-                        "UPDATE jobs SET status='cancelled',finished_ms=?1 WHERE id=?2",
-                        params![timestamp_ms(now_ms()), id],
-                    )?;
-                    event(tx, id, "cancelled", &json!({}))?;
-                }
-                "scheduling" | "running" => {
-                    tx.execute("UPDATE jobs SET status='cancelling' WHERE id=?1", [id])?;
-                    event(tx, id, "cancelling", &json!({}))?;
-                }
-                _ => {}
-            }
-            Ok(Some(tx.query_row(
-                &format!("SELECT {JOB_FIELDS} FROM jobs WHERE id=?1"),
-                [id],
-                job_row,
-            )?))
-        })?;
-        self.notify().notify_waiters();
-        Ok(view)
     }
 
     pub(crate) fn finish(
