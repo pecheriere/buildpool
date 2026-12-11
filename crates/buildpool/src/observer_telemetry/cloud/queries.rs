@@ -307,6 +307,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn keeps_cloudwatch_samples_with_utc_offsets() {
+        let response: MetricData = serde_json::from_value(json!({
+            "Id": "mem0",
+            "StatusCode": "Complete",
+            "Timestamps": [
+                "2026-12-10T21:42:00-08:00",
+                "2026-12-11T05:41:00Z",
+                "2026-12-11T11:10:00+05:30",
+                "2026-12-11T05:39:00+00:00",
+                "2026-12-10T21:38:00-08:xx",
+            ],
+            "Values": [4.0, 9.0, 12.0, 16.0, 20.0],
+        }))
+        .unwrap();
+
+        let series = response.series(60).unwrap();
+        let samples: Vec<_> = series
+            .points
+            .iter()
+            .map(|point| (point.at_ms, point.value))
+            .collect();
+        assert_eq!(
+            samples,
+            [
+                (1_796_967_720_000, 4.0),
+                (1_796_967_660_000, 9.0),
+                (1_796_967_600_000, 12.0),
+                (1_796_967_540_000, 16.0),
+            ]
+        );
+    }
+
+    #[test]
     fn parses_prices_in_microdollars_without_float_rounding() {
         for (input, expected) in [
             ("1.2354685", Some(1_235_469)),
