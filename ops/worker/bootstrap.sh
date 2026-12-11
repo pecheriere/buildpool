@@ -136,7 +136,8 @@ runtime_reapply_prerequisites() {
       value=$(awk -F= -v key="BUILDPOOL_TAILSCALE_${entry%%=*}" '$1 == key { print $2 }' /etc/buildpool/tailscale-worker.env)
       [[ "$value" == "${entry#*=}" ]] || return 1
     done
-  elif systemctl is-active --quiet buildpool-tailscale-worker.service; then
+  elif systemctl is-active --quiet buildpool-tailscale-worker.service \
+      || systemctl is-active --quiet tailscaled.service || systemctl is-enabled --quiet tailscaled.service; then
     return 1
   fi
   existing=$(docker ps -a --format '{{.Names}}') || return 1
@@ -155,7 +156,7 @@ runtime_reapply_prerequisites() {
       [[ "$mount" == "$cache" ]] || return 1
       if [[ -n "$slot_count" ]]; then
         [[ $(docker inspect -f '{{index .Config.Labels "buildpool.slot-engine"}}' "$name") == true ]] || return 1
-        read -r cpus memory < <(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$name")
+        read -r cpus memory < <(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$name") || return 1
         [[ "$cpus $memory" == "$((slot_cpus * 1000000000)) $((slot_memory * 1048576))" ]] || return 1
       elif [[ $(docker inspect -f '{{index .Config.Labels "buildpool.slot-engine"}}' "$name") == true ]]; then
         return 1
@@ -175,6 +176,8 @@ runtime_reapply_prerequisites() {
 }
 
 if [[ -n "$runtime_reapply" ]]; then
+  unset DOCKER_CONTEXT DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+  export DOCKER_HOST=unix:///var/run/docker.sock
   if ((EUID != 0)) || ! runtime_reapply_prerequisites; then
     printf '%s\n' 'The enrolled worker is not ready for runtime-only reapply.' >&2
     exit 2
