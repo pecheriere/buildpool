@@ -91,6 +91,34 @@ serves requests if the same database file contains that exact pause and has no
 active jobs or leases. Remove the file before reopening admission so a later
 restart can use the same database in normal operation.
 
+### Managed upgrades
+
+Configure the private upgrade coordinator separately from the Buildpool
+controller. Set `BUILDPOOL_UPGRADE_URL` to the coordinator origin,
+`BUILDPOOL_UPGRADE_ENVIRONMENT` to the target environment, and
+`BUILDPOOL_UPGRADE_TOKEN` to an operator credential from your secret store.
+You can also pass `--url` and `--environment` to the upgrade command.
+
+Run `buildpool upgrade` to see the available release and choose whether to
+apply it. When input or output is redirected, the command prints the
+candidate list and performs no writes. Apply and decline target one exact
+candidate. Use `--expected-generation` to bind a scripted decision to a
+generation you inspected earlier.
+
+```sh
+buildpool upgrade apply CANDIDATE_ID
+buildpool upgrade decline CANDIDATE_ID
+buildpool upgrade status
+buildpool upgrade status ROLLOUT_ID
+buildpool upgrade policy
+buildpool upgrade policy auto
+```
+
+The default `confirm` policy waits for a decision. The `auto` policy lets the
+coordinator apply future eligible releases using the same checks. To restore
+the default, run `buildpool upgrade policy confirm`. Policy changes govern
+future requests, and status remains available during controller restarts.
+
 Controller clients can safely repeat a submission after a lost response.
 `POST /v1/submissions/workspace` and `POST /v1/submissions/storage` require an
 `Idempotency-Key` header. Use the same key and identical JSON request bytes on

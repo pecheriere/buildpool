@@ -30,6 +30,8 @@ mod slots;
 mod source_files;
 #[cfg(feature = "engine")]
 mod storage;
+#[cfg(feature = "tls")]
+pub mod upgrade;
 
 pub use config::{
     AwsConfig, AwsFleet, AwsInstance, Config, Market, Provider, SlotResources, Worker,
