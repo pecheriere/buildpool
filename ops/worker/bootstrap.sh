@@ -113,8 +113,111 @@ umask 022
 
 ENGINE_IMAGE='registry.dagger.io/engine:v0.21.12@sha256:b4a1a7b7b663e0da98d7f4c675762d40d78d7e507a5756c4f1015a0e1dd6380a'
 
+planned_slot_cpuset() {
+  local index=$1 IFS=,
+  local -a allocation=("${cpu_ids[@]:host_cpus+index*slot_cpus:slot_cpus}")
+  printf '%s' "${allocation[*]}"
+}
+
+current_slot_layout_matches() {
+  local index=$1 name=$2 require_running=${3:-} allocation cpus memory cpuset id pid extra group
+  allocation=$(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.CpusetCpus}} {{.Id}} {{.State.Pid}}' "$name") || return 1
+  read -r cpus memory cpuset id pid extra <<<"$allocation"
+  [[ "$cpus $memory" == "$((slot_cpus * 1000000000)) $((slot_memory * 1048576))" \
+    && "$cpuset" == "$(planned_slot_cpuset "$index")" && "$pid" =~ ^[0-9]+$ && -z "$extra" ]] || return 1
+  if [[ "$pid" == 0 ]]; then
+    [[ -z "$require_running" ]]
+    return
+  fi
+  [[ "$id" =~ ^[0-9a-f]{64}$ && "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  group=$(awk -F: '$1 == 0 { print $3 }' "/proc/$pid/cgroup") || return 1
+  # Docker applies the resource caps in the container's cgroup above Dagger's init process.
+  while [[ -n "$group" && "$group" != / && ${group##*/} != "$id" && ${group##*/} != "docker-$id.scope" ]]; do
+    group=${group%/*}
+  done
+  [[ "$group" == /* && "$group" != / ]] || return 1
+  slot_limits_match "/sys/fs/cgroup$group" "$index"
+}
+
+slot_limits_match() {
+  local group=$1 index=$2 quota period effective memory swap
+  read -r quota period <"$group/cpu.max" || return 1
+  read -r memory <"$group/memory.max" || return 1
+  read -r swap <"$group/memory.swap.max" || return 1
+  effective=$(awk -F, '
+    {
+      for (i=1; i<=NF; i++) {
+        if ($i !~ /^[0-9]+(-[0-9]+)?$/) exit 1
+        n=split($i, range, "-")
+        first=range[1]+0
+        last=n==2 ? range[2]+0 : first
+        if (last < first) exit 1
+        for (cpu=first; cpu<=last; cpu++) {
+          printf "%s%d", separator, cpu
+          separator=","
+        }
+      }
+    }
+  ' "$group/cpuset.cpus.effective") || return 1
+  [[ "$quota" =~ ^[0-9]+$ && "$period" =~ ^[1-9][0-9]*$ && "$memory" =~ ^[0-9]+$ && "$swap" == 0 \
+    && "$effective" == "$(planned_slot_cpuset "$index")" ]] || return 1
+  ((quota == period * slot_cpus && memory == slot_memory * 1048576))
+}
+
+tailscale_bindings() {
+  jq -cn --argjson count "$1" --argjson public "$2" --argjson engine "$3" '
+    [range($count) | {port: ($public + . | tostring), target: ("127.0.0.1:" + ($engine + . | tostring))}]
+  '
+}
+
+tailscale_worker_identity() {
+  jq -e --arg dns "$2" --arg tag "$3" '
+    .BackendState == "Running" and .Self.DNSName == $dns and .Self.Tags == [$tag]
+  ' <<<"$1" >/dev/null
+}
+
+tailscale_no_funnel() {
+  jq -e '
+    def private: [.AllowFunnel[]?] | all(. == false);
+    private and all(.Foreground[]?; private)
+  ' <<<"$1" >/dev/null
+}
+
+tailscale_private_routes() {
+  local bindings=$1 config
+  config=$(tailscale serve status --json) || return 1
+  tailscale_no_funnel "$config" || return 1
+  jq -e --argjson bindings "$bindings" '
+    def enrolled_port($forward):
+      if ($forward | type) == "string" and
+         ($forward | test("^(127\\.0\\.0\\.1|localhost|\\[::1\\]):[0-9]+$")) then
+        ("127.0.0.1:" + ($forward | split(":")[-1])) as $target
+        | first($bindings[] | select(.target == $target) | .port) // null
+      else null end;
+    . as $config |
+    all($bindings[]; . as $binding |
+        $config.TCP[$binding.port] == null and
+        [$config.Foreground[]? | select(.TCP[$binding.port] != null) | .TCP[$binding.port].TCPForward]
+          == [$binding.target]) and
+    all($config.TCP[]?; enrolled_port(.TCPForward) == null) and
+    all(($config.Foreground[]?.TCP // {}) | to_entries[]; enrolled_port(.value.TCPForward) as $port |
+        $port == null or $port == .key)
+  ' <<<"$config" >/dev/null
+}
+
+runtime_tailscale_ready() {
+  local instance status bindings
+  systemctl is-active --quiet buildpool-tailscale-worker.service || return 1
+  instance=$(head -c 64 /var/lib/cloud/data/instance-id) || return 1
+  [[ "$instance" =~ ^i-([0-9a-f]{8}|[0-9a-f]{17})$ ]] || return 1
+  status=$(tailscale status --json) || return 1
+  tailscale_worker_identity "$status" "buildpool-$instance.$tailnet_suffix." tag:buildpool-worker || return 1
+  bindings=$(tailscale_bindings "${slot_count:-1}" "${slot_port:-1234}" "$engine_port") || return 1
+  tailscale_private_routes "$bindings"
+}
+
 runtime_reapply_prerequisites() {
-  local package index name cache network args mount cpus memory entry existing labelled value
+  local package index name cache network args mount entry existing labelled value
   local -A allowed=()
   grep -Fxq 'ID=ubuntu' /etc/os-release || return 1
   grep -Eq '^VERSION_ID=("24\.04"|24\.04)$' /etc/os-release || return 1
@@ -130,12 +233,12 @@ runtime_reapply_prerequisites() {
   [[ -n "${BUILDPOOL_STAGED_EGRESS:-}" && -f "$BUILDPOOL_STAGED_EGRESS" && ! -L "$BUILDPOOL_STAGED_EGRESS" ]] || return 1
   [[ $(sha256sum <"$BUILDPOOL_STAGED_EGRESS") == "$EGRESS_SHA256  -" ]] || return 1
   if [[ -n "$tailnet_client" ]]; then
-    systemctl is-active --quiet buildpool-tailscale-worker.service || return 1
     for entry in "CLIENT_ID=$tailnet_client" "DNS_SUFFIX=$tailnet_suffix" "SLOT_COUNT=${slot_count:-1}" \
         "SLOT_PORT=${slot_port:-1234}" "ENGINE_PORT=$engine_port"; do
       value=$(awk -F= -v key="BUILDPOOL_TAILSCALE_${entry%%=*}" '$1 == key { print $2 }' /etc/buildpool/tailscale-worker.env)
       [[ "$value" == "${entry#*=}" ]] || return 1
     done
+    runtime_tailscale_ready || return 1
   elif systemctl is-active --quiet buildpool-tailscale-worker.service \
       || systemctl is-active --quiet tailscaled.service || systemctl is-enabled --quiet tailscaled.service; then
     return 1
@@ -156,8 +259,7 @@ runtime_reapply_prerequisites() {
       [[ "$mount" == "$cache" ]] || return 1
       if [[ -n "$slot_count" ]]; then
         [[ $(docker inspect -f '{{index .Config.Labels "buildpool.slot-engine"}}' "$name") == true ]] || return 1
-        read -r cpus memory < <(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$name") || return 1
-        [[ "$cpus $memory" == "$((slot_cpus * 1000000000)) $((slot_memory * 1048576))" ]] || return 1
+        current_slot_layout_matches "$index" "$name" || return 1
       elif [[ $(docker inspect -f '{{index .Config.Labels "buildpool.slot-engine"}}' "$name") == true ]]; then
         return 1
       fi
@@ -461,31 +563,6 @@ if [[ -z "$runtime_reapply" && -n "$slot_count$previous_slot_engines" ]]; then
   done
 fi
 
-verify_slot_limits() {
-  local name=$1 id pid group quota period effective memory swap
-  read -r id pid < <(docker inspect -f '{{.Id}} {{.State.Pid}}' "$name")
-  group=$(awk -F: '$1 == 0 { print $3 }' "/proc/$pid/cgroup")
-  # Dagger moves itself into an init subgroup. Docker applies the caps at
-  # the container's cgroup above it, where they constrain all descendants.
-  while [[ -n "$group" && "$group" != / && ${group##*/} != "$id" && ${group##*/} != "docker-$id.scope" ]]; do
-    group=${group%/*}
-  done
-  if [[ -z "$group" || "$group" == / ]]; then
-    printf 'Cannot locate the cgroup for %s.\n' "$name" >&2
-    return 1
-  fi
-  group="/sys/fs/cgroup$group"
-  read -r quota period <"$group/cpu.max"
-  read -r memory <"$group/memory.max"
-  read -r swap <"$group/memory.swap.max"
-  effective=$(awk -F, '{ for (i=1; i<=NF; i++) { n=split($i,range,"-"); count+=(n==2 ? range[2]-range[1]+1 : 1) } } END { print count }' "$group/cpuset.cpus.effective")
-  if [[ ! "$quota" =~ ^[0-9]+$ || ! "$memory" =~ ^[0-9]+$ || "$swap" != 0 ]] ||
-     ((quota != period * slot_cpus || effective != slot_cpus || memory != slot_memory * 1048576)); then
-    printf 'The kernel resource limits for %s differ from its allocation.\n' "$name" >&2
-    return 1
-  fi
-}
-
 docker_run=(docker run)
 if [[ -n "$runtime_reapply" ]]; then docker_run+=(--pull=never); fi
 if [[ -z "$slot_count" ]]; then
@@ -516,8 +593,7 @@ EOF
     cache="dagger-engine-cache-slot-$number"
     network="dagger-bp$number"
     if ((index == 0)); then name=dagger-engine; cache=dagger-engine-cache; network=dagger; fi
-    allocation=("${cpu_ids[@]:host_cpus+index*slot_cpus:slot_cpus}")
-    cpuset=$(IFS=,; printf '%s' "${allocation[*]}")
+    cpuset=$(planned_slot_cpuset "$index")
     "${docker_run[@]}" -d --name "$name" --label buildpool.slot-engine=true \
       --privileged --network host --cgroupns private --restart unless-stopped \
       --cpus "$slot_cpus" --cpuset-cpus "$cpuset" \
@@ -528,7 +604,10 @@ EOF
       -v /etc/buildpool/dagger-xtables.lock:/run/xtables.lock -v "$cache:/var/lib/dagger" \
       "$ENGINE_IMAGE" --addr "tcp://127.0.0.1:$((engine_port + index))" \
       --network-name "$network" --network-cidr "10.87.$index.0/24"
-    verify_slot_limits "$name"
+    if ! current_slot_layout_matches "$index" "$name" running; then
+      printf 'The running resource limits for %s differ from its allocation.\n' "$name" >&2
+      exit 1
+    fi
   done
 fi
 
@@ -538,6 +617,11 @@ if [[ -z "$runtime_reapply" ]]; then systemctl enable buildpool-egress.service; 
 systemctl restart buildpool-egress.service
 curl --fail --silent --show-error --noproxy '*' --retry 12 --retry-all-errors \
   --retry-delay 1 --max-time 2 http://10.87.0.1:3128/attest >/dev/null
+
+if [[ -n "$runtime_reapply" && -n "$tailnet_client" ]] && ! runtime_tailscale_ready; then
+  printf '%s\n' 'The worker does not have its enrolled private Tailscale routes after runtime reapply.' >&2
+  exit 1
+fi
 
 if [[ -z "$runtime_reapply" && -n "$tailnet_client" ]]; then
   install -d -m 0755 /etc/systemd/system/tailscaled.service.d /usr/local/libexec
@@ -555,9 +639,10 @@ EOF
   printf 'BUILDPOOL_TAILSCALE_SLOT_COUNT=%s\nBUILDPOOL_TAILSCALE_SLOT_PORT=%s\nBUILDPOOL_TAILSCALE_ENGINE_PORT=%s\n' \
     "${slot_count:-1}" "${slot_port:-1234}" "$engine_port" >>/etc/buildpool/tailscale-worker.env
 
-  cat >/usr/local/libexec/buildpool-tailscale-worker <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+    declare -f tailscale_bindings tailscale_worker_identity tailscale_no_funnel tailscale_private_routes
+    cat <<'EOF'
 
 metadata=http://169.254.169.254/latest
 token=$(curl --fail --silent --show-error --noproxy '*' --max-time 3 \
@@ -572,8 +657,7 @@ tag=tag:buildpool-worker
 count=${BUILDPOOL_TAILSCALE_SLOT_COUNT:-1}
 public_base=${BUILDPOOL_TAILSCALE_SLOT_PORT:-1234}
 engine_base=${BUILDPOOL_TAILSCALE_ENGINE_PORT:-1235}
-bindings=$(jq -cn --argjson count "$count" --argjson public "$public_base" --argjson engine "$engine_base" '
-    [range($count) | {port: ($public + . | tostring), target: ("127.0.0.1:" + ($engine + . | tostring))}]')
+bindings=$(tailscale_bindings "$count" "$public_base" "$engine_base")
 
 # Port ownership was checked during bootstrap. A later manual Serve rule
 # must be cleared before this service can start.
@@ -623,13 +707,13 @@ case "$state" in
 esac
 status=$(tailscale status --json)
 expected_dns="$hostname.$BUILDPOOL_TAILSCALE_DNS_SUFFIX."
-jq -e --arg dns "$expected_dns" --arg tag "$tag" \
-    '.BackendState == "Running" and .Self.DNSName == $dns and .Self.Tags == [$tag]' <<<"$status" >/dev/null || {
+tailscale_worker_identity "$status" "$expected_dns" "$tag" || {
     printf 'Expected Tailscale worker %s with %s. Observed: ' "$expected_dns" "$tag" >&2
     jq -c '{state:.BackendState,name:.Self.DNSName,tags:.Self.Tags}' <<<"$status" >&2
     exit 1
 }
-tailscale serve status --json | jq -e '[.AllowFunnel[]?] | all(. == false)' >/dev/null || {
+serve_config=$(tailscale serve status --json)
+tailscale_no_funnel "$serve_config" || {
     printf '%s\n' 'Disable Tailscale Funnel on this worker before serving the Dagger engine.' >&2
     exit 1
 }
@@ -666,12 +750,7 @@ for ((slot=0; slot<count; slot++)); do
 done
 for ((attempt=0; attempt<10; attempt++)); do
     if ! kill -0 "${serve_pids[@]}"; then break; fi
-    if tailscale serve status --json | jq -e --argjson bindings "$bindings" '
-        . as $config | all($bindings[];
-            . as $binding | $config.TCP[$binding.port] == null and
-            any($config.Foreground[]?; .TCP[$binding.port].TCPForward == $binding.target and
-                ([.AllowFunnel[]?] | all(. == false))))
-    ' >/dev/null; then
+    if tailscale_private_routes "$bindings"; then
         systemd-notify --ready
         wait -n "${serve_pids[@]}"
         exit 1
@@ -681,6 +760,7 @@ done
 printf '%s\n' 'Tailscale did not report all private Dagger slot forwards.' >&2
 exit 1
 EOF
+  } >/usr/local/libexec/buildpool-tailscale-worker
   chmod 0755 /usr/local/libexec/buildpool-tailscale-worker
 
   cat >/etc/systemd/system/buildpool-tailscale-worker.service <<'EOF'
