@@ -1,10 +1,26 @@
 use super::{
-    ControllerCapacity, ControllerConfig, JobTimings, JobView, StorageSubmission, Submission,
+    ControllerCapacity, ControllerConfig, ControllerMaintenance, JobTimings, JobView,
+    StorageSubmission, Submission, WorkerMaintenance, protocol::valid_submission_key,
 };
-use crate::{Attempt, JobResult, Stats};
-use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Method, Url};
+use crate::{Attempt, JobResult, Stats, config::valid_name};
+use anyhow::{Context, Result, ensure};
+use reqwest::{Method, StatusCode, Url};
 use serde::{Serialize, de::DeserializeOwned};
+use std::{fmt, num::NonZeroU32};
+
+#[derive(Debug)]
+struct HttpError {
+    status: StatusCode,
+    message: String,
+}
+
+impl fmt::Display for HttpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.status, self.message)
+    }
+}
+
+impl std::error::Error for HttpError {}
 
 pub struct Client {
     url: Url,
@@ -52,6 +68,16 @@ impl Client {
         endpoint: &str,
         body: Option<&impl Serialize>,
     ) -> Result<T> {
+        self.request_with_key(method, endpoint, body, None).await
+    }
+
+    async fn request_with_key<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        endpoint: &str,
+        body: Option<&impl Serialize>,
+        key: Option<&str>,
+    ) -> Result<T> {
         let request = self
             .http
             .request(method, self.url.join(endpoint)?)
@@ -59,6 +85,12 @@ impl Client {
         let request = match body {
             Some(body) => request.json(body),
             None => request,
+        };
+        let request = if let Some(key) = key {
+            ensure!(valid_submission_key(key), "invalid idempotency key");
+            request.header("idempotency-key", key)
+        } else {
+            request
         };
         let response = request
             .send()
@@ -74,7 +106,11 @@ impl Client {
                 .get("error")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("controller request failed");
-            bail!("{status}: {message}");
+            return Err(HttpError {
+                status,
+                message: message.into(),
+            }
+            .into());
         }
         Ok(response.json().await?)
     }
@@ -86,6 +122,63 @@ impl Client {
     pub async fn submit_storage(&self, job: &StorageSubmission) -> Result<JobView> {
         self.request(Method::POST, "/v1/storage-jobs", Some(job))
             .await
+    }
+
+    /// Detect whether the server supports safe submission replay.
+    pub async fn supports_submission_replay(&self) -> Result<bool> {
+        match self
+            .request(Method::GET, "/v1/submissions", None::<&()>)
+            .await
+        {
+            Err(error)
+                if error
+                    .downcast_ref::<HttpError>()
+                    .is_some_and(|failure| failure.status == StatusCode::NOT_FOUND) =>
+            {
+                Ok(false)
+            }
+            result => result,
+        }
+    }
+
+    /// Submit or recover the job created by an earlier identical workspace request.
+    pub async fn submit_with_key(&self, job: &Submission, key: &str) -> Result<JobView> {
+        self.request_with_key(
+            Method::POST,
+            "/v1/submissions/workspace",
+            Some(job),
+            Some(key),
+        )
+        .await
+    }
+
+    /// Submit or recover the job created by an earlier identical storage request.
+    pub async fn submit_storage_with_key(
+        &self,
+        job: &StorageSubmission,
+        key: &str,
+    ) -> Result<JobView> {
+        self.request_with_key(
+            Method::POST,
+            "/v1/submissions/storage",
+            Some(job),
+            Some(key),
+        )
+        .await
+    }
+
+    /// Whether a read or an idempotent request may be retried after this failure.
+    pub fn reconnectable(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<reqwest::Error>().is_some_and(|error| {
+            error.is_connect() || error.is_timeout() || error.is_body() || error.is_request()
+        }) || error.downcast_ref::<HttpError>().is_some_and(|error| {
+            matches!(
+                error.status,
+                StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            )
+        })
     }
 
     pub async fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<JobView>> {
@@ -153,6 +246,72 @@ impl Client {
 
     pub async fn replace_config(&self, config: &ControllerConfig) -> Result<ControllerConfig> {
         self.request(Method::PUT, "/v1/config", Some(config)).await
+    }
+
+    /// Read deployment status using a client created with the maintenance token.
+    pub async fn maintenance(&self) -> Result<ControllerMaintenance> {
+        self.request(Method::GET, "/v1/maintenance", None::<&()>)
+            .await
+    }
+
+    /// Pause new claims for this deployment generation.
+    pub async fn pause(&self, generation: NonZeroU32) -> Result<ControllerMaintenance> {
+        self.request(
+            Method::PUT,
+            &format!("/v1/maintenance/{generation}"),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// Resume claims after completing or deferring this deployment generation.
+    pub async fn resume(&self, generation: NonZeroU32) -> Result<ControllerMaintenance> {
+        self.request(
+            Method::DELETE,
+            &format!("/v1/maintenance/{generation}"),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// Inspect a worker's deployment pause and provider state.
+    pub async fn worker_maintenance(&self, worker: &str) -> Result<WorkerMaintenance> {
+        self.worker_maintenance_request(Method::GET, worker, None)
+            .await
+    }
+
+    /// Start draining an individual worker under a deployment generation.
+    pub async fn pause_worker(
+        &self,
+        worker: &str,
+        generation: NonZeroU32,
+    ) -> Result<WorkerMaintenance> {
+        self.worker_maintenance_request(Method::PUT, worker, Some(generation))
+            .await
+    }
+
+    /// Remove this deployment's pause after independently verifying worker readiness.
+    pub async fn resume_worker(
+        &self,
+        worker: &str,
+        generation: NonZeroU32,
+    ) -> Result<WorkerMaintenance> {
+        self.worker_maintenance_request(Method::DELETE, worker, Some(generation))
+            .await
+    }
+
+    async fn worker_maintenance_request(
+        &self,
+        method: Method,
+        worker: &str,
+        generation: Option<NonZeroU32>,
+    ) -> Result<WorkerMaintenance> {
+        ensure!(valid_name(worker), "invalid worker name");
+        let endpoint = match generation {
+            Some(generation) => format!("/v1/maintenance/workers/{worker}/{generation}"),
+            None => format!("/v1/maintenance/workers/{worker}"),
+        };
+        self.request(method, &endpoint, None::<&()>).await
     }
 }
 

@@ -29,6 +29,7 @@ impl Request {
 pub(crate) struct Ticket {
     pub id: String,
     pub request: Request,
+    pub paused_queue_ms: u64,
     storage: Storage,
 }
 
@@ -63,6 +64,7 @@ impl Ticket {
         Ok(Self {
             id,
             request,
+            paused_queue_ms: 0,
             storage: Storage::Files {
                 root: root.into(),
                 dir,
@@ -71,10 +73,11 @@ impl Ticket {
         })
     }
 
-    pub fn managed(database: Database, id: i64, request: Request) -> Self {
+    pub fn managed(database: Database, id: i64, request: Request, paused_queue_ms: u64) -> Self {
         Self {
             id: id.to_string(),
             request,
+            paused_queue_ms,
             storage: Storage::Sqlite { database, id },
         }
     }

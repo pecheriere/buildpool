@@ -110,6 +110,27 @@ impl Pool {
         &self.config.workers
     }
 
+    pub(crate) async fn knows_worker(&self, name: &str) -> Result<bool> {
+        if self.workers().iter().any(|worker| worker.name == name) {
+            return Ok(true);
+        }
+        let (Some(config), Some(instance_id)) = (&self.config.aws, name.strip_prefix("ec2-"))
+        else {
+            return Ok(false);
+        };
+        if config
+            .instances
+            .iter()
+            .any(|instance| instance.instance_id == instance_id)
+        {
+            return Ok(true);
+        }
+        if config.fleets.is_empty() {
+            return Ok(false);
+        }
+        fleet::contains_member(config, self.aws(config).await, instance_id).await
+    }
+
     async fn aws(&self, config: &AwsConfig) -> &Aws {
         self.aws.get_or_init(|| Aws::connect(config)).await
     }
@@ -326,9 +347,9 @@ impl Pool {
                 self.record(ticket, report, started, prior_queue_ms);
                 return Err(error);
             }
-            let wait = options
-                .wait_for_slot
-                .saturating_sub(Duration::from_millis(prior_queue_ms));
+            let wait = options.wait_for_slot.saturating_sub(Duration::from_millis(
+                prior_queue_ms.saturating_sub(ticket.paused_queue_ms),
+            ));
             let connection = if wait.is_zero() && !options.wait_for_slot.is_zero() {
                 Err(anyhow::anyhow!("job exceeded its queue deadline"))
             } else {

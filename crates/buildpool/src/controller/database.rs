@@ -1,21 +1,28 @@
-use super::{ControllerConfig, JobEvent, JobTimings, JobView, StorageResult, StoredSubmission};
+use super::{
+    ControllerConfig, JobEvent, JobTimings, JobView, StartupPause, StorageResult, StoredSubmission,
+};
 use crate::{
     Attempt, Config, Outcome, Timing,
     queue::{Request, now_ms},
     slots,
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde_json::{Value, json};
 use std::{
     fs::File,
     num::NonZeroUsize,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::Notify;
 
+pub(super) mod maintenance;
+pub(super) mod submission;
 #[cfg(test)]
 mod timings_tests;
 
@@ -23,6 +30,7 @@ pub(crate) struct Claimed {
     pub id: i64,
     pub job: StoredSubmission,
     pub request: Request,
+    pub paused_queue_ms: u64,
 }
 
 #[derive(Clone)]
@@ -118,6 +126,23 @@ CREATE TABLE IF NOT EXISTS workers (
     retiring INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS controller_state (key TEXT PRIMARY KEY, value BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS controller_maintenance (
+    generation INTEGER PRIMARY KEY CHECK (generation > 0),
+    paused_ms INTEGER NOT NULL,
+    resumed_ms INTEGER CHECK (resumed_ms >= paused_ms)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_maintenance
+    ON controller_maintenance((1)) WHERE resumed_ms IS NULL;
+CREATE TABLE IF NOT EXISTS worker_maintenance (
+    worker TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    paused_ms INTEGER
+);
+CREATE TABLE IF NOT EXISTS job_submissions (
+    key TEXT PRIMARY KEY,
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    job_id INTEGER NOT NULL REFERENCES jobs(id)
+);
 PRAGMA user_version = 1;
 "#;
 
@@ -215,26 +240,56 @@ fn finish_in(
 
 impl Database {
     pub(crate) fn open(path: &Path, initial_config: &str) -> Result<Self> {
-        if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+        Self::open_controller(path, initial_config, None)
+    }
+
+    pub(crate) fn open_for_startup(
+        path: &Path,
+        initial_config: &str,
+        pause: StartupPause,
+    ) -> Result<Self> {
+        Self::open_controller(path, initial_config, Some(pause))
+    }
+
+    fn open_controller(
+        path: &Path,
+        initial_config: &str,
+        pause: Option<StartupPause>,
+    ) -> Result<Self> {
+        if pause.is_none() {
+            if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)?;
         }
-        // Keep the pathname for the database lock stable even if callers pass
-        // a relative path. A controller exclusively owns this local database.
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
-        let path = path.canonicalize()?;
+        // A controller exclusively owns its canonical database path.
+        let path = path
+            .canonicalize()
+            .context("locating controller database")?;
         let mut owner_path = path.as_os_str().to_os_string();
         owner_path.push(".owner");
         let owner = slots::lock(Path::new(&owner_path), false)?
             .context("a controller already owns this database")?;
-        let mut conn = Connection::open(&path)?;
+        let mut conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
         conn.busy_timeout(Duration::from_secs(2))?;
+        if let Some(pause) = pause {
+            let metadata = path.metadata()?;
+            ensure!(
+                metadata.dev() == pause.database_device && metadata.ino() == pause.database_inode,
+                "controller database file differs from the recorded drain"
+            );
+            maintenance::check_startup_pause(&conn, pause)?;
+        }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(version <= 1, "database uses a newer schema version");
@@ -380,20 +435,6 @@ impl Database {
         })
     }
 
-    pub(crate) fn enqueue(&self, spec: &StoredSubmission, request: &Request) -> Result<JobView> {
-        let view = self.transaction(|tx| {
-            tx.execute(
-                "INSERT INTO jobs(status,config_version,submitted_ms,spec,request) SELECT 'queued',version,?1,?2,?3 FROM config WHERE id=1",
-                params![timestamp_ms(request.submitted_ms), serde_json::to_string(spec)?, serde_json::to_string(request)?],
-            )?;
-            let id = tx.last_insert_rowid();
-            event(tx, id, "queued", &json!({}))?;
-            Ok(tx.query_row(&format!("SELECT {JOB_FIELDS} FROM jobs WHERE id=?1"), [id], job_row)?)
-        })?;
-        self.notify().notify_waiters();
-        Ok(view)
-    }
-
     pub(crate) fn list(&self, before: Option<i64>, limit: u32) -> Result<Vec<JobView>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(&format!(
@@ -436,16 +477,23 @@ impl Database {
     /// scheduler and never sits in `scheduling`.
     pub(crate) fn claim(&self) -> Result<Option<Claimed>> {
         let (claimed, changed) = self.transaction(|tx| {
+            if maintenance::admission_paused(tx)? {
+                return Ok((None, false));
+            }
+            let select = format!(
+                "SELECT id,spec,request,{credit} FROM jobs WHERE status='queued' ORDER BY id LIMIT 1",
+                credit = maintenance::QUEUE_CREDIT,
+            );
             let mut changed = false;
             loop {
-                let row: Option<(i64, String, String)> = tx
+                let row: Option<(i64, String, String, i64)> = tx
                     .query_row(
-                        "SELECT id,spec,request FROM jobs WHERE status='queued' ORDER BY id LIMIT 1",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        &select,
+                        [timestamp_ms(now_ms())],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()?;
-                let Some((id, spec, request)) = row else {
+                let Some((id, spec, request, paused_queue_ms)) = row else {
                     return Ok((None, changed));
                 };
                 tx.execute("UPDATE jobs SET status='scheduling' WHERE id=?1", [id])?;
@@ -459,8 +507,9 @@ impl Database {
                     });
                 match parsed {
                     Ok((job, request)) => {
+                        let paused_queue_ms = u64::try_from(paused_queue_ms)?;
                         event(tx, id, "scheduling", &json!({}))?;
-                        return Ok((Some(Claimed { id, job, request }), changed));
+                        return Ok((Some(Claimed { id, job, request, paused_queue_ms }), changed));
                     }
                     Err((part, error)) => finish_in(
                         tx,
@@ -567,13 +616,18 @@ impl Database {
     /// Expire Spot jobs even when the runner has no room to claim them.
     pub(crate) fn expire_queued_spot(&self, now: u64) -> Result<()> {
         let changed = self.transaction(|tx| {
+            if maintenance::admission_paused(tx)? {
+                return Ok(false);
+            }
             let mut stmt = tx.prepare(&format!(
                 "SELECT id, request FROM
-                 (SELECT {JOB_FIELDS}, request FROM jobs WHERE status='queued')
+                 (SELECT {JOB_FIELDS}, request, {credit} AS paused_queue_ms
+                  FROM jobs WHERE status='queued')
                  WHERE CASE WHEN json_valid(request) THEN
                      json_extract(request, '$.spot') = 1 AND queue_budget_ms > 0 AND
-                     submitted_ms + queue_budget_ms <= ?1
+                     max(0, ?1 - submitted_ms - paused_queue_ms) >= queue_budget_ms
                  ELSE 0 END",
+                credit = maintenance::QUEUE_CREDIT,
             ))?;
             let rows = stmt.query_map([timestamp_ms(now)], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
@@ -627,9 +681,12 @@ impl Database {
     pub(crate) fn pending(&self) -> Result<Vec<Request>> {
         self.read(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT request FROM jobs WHERE status IN ('queued','scheduling') ORDER BY id",
+                "SELECT request FROM jobs
+                 WHERE status='scheduling' OR (status='queued' AND NOT ?1) ORDER BY id",
             )?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map([maintenance::admission_paused(conn)?], |row| {
+                row.get::<_, String>(0)
+            })?;
             let mut requests = Vec::new();
             for row in rows {
                 if let Ok(request) = serde_json::from_str::<Request>(&row?)

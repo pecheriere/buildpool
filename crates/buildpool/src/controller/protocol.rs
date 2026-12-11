@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::PathBuf};
 
+pub(super) fn valid_submission_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:".contains(&byte))
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submission {
@@ -206,4 +214,31 @@ pub struct ControllerConfig {
 #[serde(deny_unknown_fields)]
 pub struct ControllerCapacity {
     pub max_in_flight: NonZeroUsize,
+}
+
+/// Status of the controller's durable deployment pause.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerMaintenance {
+    pub version: String,
+    pub generation: Option<std::num::NonZeroU32>,
+    pub paused_since_ms: Option<i64>,
+    pub queued: i64,
+    pub scheduling: i64,
+    pub running: i64,
+    pub cancelling: i64,
+    pub leases: i64,
+    pub safe_to_stop: bool,
+}
+
+/// Admission and provider lifecycle state of one worker during maintenance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerMaintenance {
+    pub worker: String,
+    pub generation: Option<std::num::NonZeroU32>,
+    pub paused_since_ms: Option<i64>,
+    pub leases: i64,
+    pub lifecycle_busy: bool,
+    pub provider_draining: bool,
+    pub provider_retiring: bool,
+    pub safe_to_stop: bool,
 }

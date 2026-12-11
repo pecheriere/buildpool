@@ -4,6 +4,8 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
+mod maintenance;
+
 fn activity(conn: &Connection, name: &str) -> Result<()> {
     conn.execute(
         "INSERT INTO workers(name,activity_ms) VALUES(?1,?2) ON CONFLICT(name) DO UPDATE SET activity_ms=excluded.activity_ms",
@@ -15,7 +17,9 @@ fn activity(conn: &Connection, name: &str) -> Result<()> {
 impl Database {
     pub(crate) fn gate(&self, name: &str) -> Result<bool> {
         self.transaction(|tx| Ok(tx.execute(
-            "INSERT OR IGNORE INTO gates(name) SELECT ?1 WHERE NOT EXISTS(SELECT 1 FROM leases WHERE worker=?1)",
+            "INSERT OR IGNORE INTO gates(name) SELECT ?1
+             WHERE NOT EXISTS(SELECT 1 FROM leases WHERE worker=?1)
+             AND NOT EXISTS(SELECT 1 FROM worker_maintenance WHERE worker=?1 AND paused_ms IS NOT NULL)",
             [name],
         )? == 1))
     }
@@ -30,7 +34,9 @@ impl Database {
     pub(crate) fn lease(&self, name: &str, count: u16, excluded: &[u16]) -> Result<Option<u16>> {
         self.transaction(|tx| {
             let blocked: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1) OR EXISTS(SELECT 1 FROM workers WHERE name=?1 AND draining)",
+                "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1)
+                 OR EXISTS(SELECT 1 FROM workers WHERE name=?1 AND draining)
+                 OR EXISTS(SELECT 1 FROM worker_maintenance WHERE worker=?1 AND paused_ms IS NOT NULL)",
                 [name], |row| row.get(0),
             )?;
             if blocked { return Ok(None); }
@@ -68,14 +74,13 @@ impl Database {
 
     pub(crate) fn worker_flags(&self, name: &str) -> Result<(bool, bool)> {
         self.read(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT draining,retiring FROM workers WHERE name=?1",
-                    [name],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()?
-                .unwrap_or_default())
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workers WHERE name=?1 AND draining)
+                 OR EXISTS(SELECT 1 FROM worker_maintenance WHERE worker=?1 AND paused_ms IS NOT NULL),
+                 EXISTS(SELECT 1 FROM workers WHERE name=?1 AND retiring)",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
         })
     }
 

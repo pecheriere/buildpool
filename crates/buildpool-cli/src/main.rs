@@ -8,9 +8,9 @@ use buildpool::{
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::{
     collections::BTreeMap,
-    io::{self, Write},
+    io::{self, Read, Write},
     net::SocketAddr,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     path::{PathBuf, absolute},
     process::ExitCode,
     time::Duration,
@@ -53,6 +53,9 @@ enum Action {
         workspace_root: PathBuf,
         #[arg(long, default_value = "64")]
         max_in_flight: NonZeroUsize,
+        /// If the file exists, require its persisted pause before serving.
+        #[arg(long)]
+        startup_pause_file: Option<PathBuf>,
     },
     /// Inspect or control jobs on the HTTP controller.
     Jobs {
@@ -63,6 +66,11 @@ enum Action {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Control the admission pause used during controller upgrades.
+    Maintenance {
+        #[command(subcommand)]
+        action: MaintenanceAction,
     },
     /// List configured worker capacity.
     Workers,
@@ -83,6 +91,28 @@ enum Action {
     },
     /// Run a command in a container with the source tree mounted at /workspace.
     Run(Box<RunArgs>),
+}
+
+#[derive(Subcommand)]
+enum MaintenanceAction {
+    /// Show the deployed version, pause and outstanding work.
+    Status,
+    /// Block new job claims under this deployment generation.
+    Pause { generation: NonZeroU32 },
+    /// Reopen admission after a deployment or a deferred upgrade.
+    Resume { generation: NonZeroU32 },
+    /// Show an individual worker's leases, pause and provider activity.
+    WorkerStatus { worker: String },
+    /// Block new leases and idle lifecycle actions for a worker.
+    WorkerPause {
+        worker: String,
+        generation: NonZeroU32,
+    },
+    /// Reopen an individual worker after verifying its readiness.
+    WorkerResume {
+        worker: String,
+        generation: NonZeroU32,
+    },
 }
 
 #[derive(Args)]
@@ -137,6 +167,9 @@ struct RunArgs {
     wait_seconds: u64,
     #[arg(long, default_value_t = 1800)]
     timeout_seconds: u64,
+    /// Recover a previous identical submission using this controller request key.
+    #[arg(long)]
+    idempotency_key: Option<String>,
     #[arg(last = true, required = true, num_args = 1..)]
     argv: Vec<String>,
 }
@@ -243,6 +276,29 @@ fn network(hosts: Vec<String>) -> Network {
     }
 }
 
+fn startup_pause(path: &std::path::Path) -> Result<Option<controller::StartupPause>> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let directory = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            ensure!(directory.is_dir(), "startup pause directory is unavailable");
+            return Ok(None);
+        }
+        Err(error) => return Err(error).context("inspecting startup pause file"),
+    };
+    ensure!(metadata.is_file(), "startup pause must be a regular file");
+    let file = std::fs::File::open(path).context("opening startup pause file")?;
+    let mut input = Vec::new();
+    file.take(1025).read_to_end(&mut input)?;
+    ensure!(input.len() <= 1024, "startup pause file is too large");
+    Ok(Some(
+        serde_json::from_slice(&input).context("reading startup pause file")?,
+    ))
+}
+
 async fn run(cli: Cli) -> Result<u8> {
     let state = cli
         .state_dir
@@ -262,13 +318,19 @@ async fn run(cli: Cli) -> Result<u8> {
             database,
             workspace_root,
             max_in_flight,
+            startup_pause_file,
         } => {
             let initial_config = match std::fs::read_to_string(&cli.config) {
                 Ok(config) => config,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
                 Err(error) => return Err(error).context("reading controller's initial config"),
             };
-            controller::serve(ServeOptions {
+            let maintenance_token = match std::env::var("BUILDPOOL_MAINTENANCE_TOKEN") {
+                Ok(token) => Some(token),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(error) => return Err(error).context("reading BUILDPOOL_MAINTENANCE_TOKEN"),
+            };
+            let options = ServeOptions {
                 address: listen,
                 database: database.unwrap_or_else(|| state.join("controller.sqlite")),
                 workspace_root,
@@ -276,8 +338,23 @@ async fn run(cli: Cli) -> Result<u8> {
                 dagger: cli.dagger,
                 token: token()?,
                 max_in_flight,
-            })
-            .await?;
+            };
+            let pause = startup_pause_file
+                .as_deref()
+                .map(startup_pause)
+                .transpose()?
+                .flatten();
+            if let Some(pause) = pause {
+                controller::serve_with_startup_pause(
+                    options,
+                    maintenance_token
+                        .context("a startup pause requires BUILDPOOL_MAINTENANCE_TOKEN")?,
+                    pause,
+                )
+                .await?;
+            } else {
+                controller::serve_with_maintenance(options, maintenance_token).await?;
+            }
             Ok(0)
         }
         Action::Jobs { action } => {
@@ -331,6 +408,34 @@ async fn run(cli: Cli) -> Result<u8> {
                             .replace_config(&ControllerConfig { version, toml })
                             .await?,
                     )?;
+                }
+            }
+            Ok(0)
+        }
+        Action::Maintenance { action } => {
+            let client = Client::new(
+                cli.server
+                    .as_deref()
+                    .context("pass --server or set BUILDPOOL_SERVER")?,
+                std::env::var("BUILDPOOL_MAINTENANCE_TOKEN")
+                    .context("set BUILDPOOL_MAINTENANCE_TOKEN for controller maintenance")?,
+            )?;
+            match action {
+                MaintenanceAction::Status => print_json(&client.maintenance().await?)?,
+                MaintenanceAction::Pause { generation } => {
+                    print_json(&client.pause(generation).await?)?
+                }
+                MaintenanceAction::Resume { generation } => {
+                    print_json(&client.resume(generation).await?)?
+                }
+                MaintenanceAction::WorkerStatus { worker } => {
+                    print_json(&client.worker_maintenance(&worker).await?)?
+                }
+                MaintenanceAction::WorkerPause { worker, generation } => {
+                    print_json(&client.pause_worker(&worker, generation).await?)?
+                }
+                MaintenanceAction::WorkerResume { worker, generation } => {
+                    print_json(&client.resume_worker(&worker, generation).await?)?
                 }
             }
             Ok(0)
@@ -426,6 +531,7 @@ async fn run(cli: Cli) -> Result<u8> {
                 detach,
                 wait_seconds,
                 timeout_seconds,
+                idempotency_key,
                 argv,
             } = *args;
             let output = output
@@ -465,7 +571,15 @@ async fn run(cli: Cli) -> Result<u8> {
                     output.destination = absolute(&output.destination)?;
                 }
                 let client = remote()?;
-                let submitted = client.submit(&Submission { job, options }).await?;
+                let submission = Submission { job, options };
+                let submitted = if let Some(key) = idempotency_key {
+                    reconnect(|| client.submit_with_key(&submission, &key)).await?
+                } else if reconnect(|| client.supports_submission_replay()).await? {
+                    let key = new_submission_key()?;
+                    reconnect(|| client.submit_with_key(&submission, &key)).await?
+                } else {
+                    client.submit(&submission).await?
+                };
                 if detach {
                     println!("{}", submitted.id);
                     return Ok(0);
@@ -473,6 +587,10 @@ async fn run(cli: Cli) -> Result<u8> {
                 return wait_for_job(&client, submitted.id, timings, true).await;
             }
             ensure!(!detach, "--detach requires a controller URL");
+            ensure!(
+                idempotency_key.is_none(),
+                "--idempotency-key requires a controller URL"
+            );
             let pool = local()?;
             let result = tokio::select! {
                 result = pool.run(job, options) => result?,
@@ -562,6 +680,33 @@ fn print_result(result: JobResult, timings: bool) -> Result<u8> {
     Ok(result.exit_code)
 }
 
+fn new_submission_key() -> Result<String> {
+    let mut random = [0_u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+async fn reconnect<T, F, Fut>(mut request: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let delay = Duration::from_millis(250);
+    loop {
+        match tokio::time::timeout_at(deadline, request()).await {
+            Ok(Err(error))
+                if Client::reconnectable(&error)
+                    && tokio::time::Instant::now() + delay < deadline =>
+            {
+                tokio::time::sleep(delay).await
+            }
+            Ok(result) => return result,
+            Err(error) => return Err(error).context("waiting for Buildpool controller"),
+        }
+    }
+}
+
 async fn wait_for_job(
     client: &Client,
     id: i64,
@@ -571,7 +716,7 @@ async fn wait_for_job(
     let result = async {
         let mut previous = String::new();
         loop {
-            let view = client.job(id).await?;
+            let view = reconnect(|| client.job(id)).await?;
             if previous != view.status {
                 eprintln!("buildpool: job {id} {}", view.status);
                 previous = view.status.clone();
@@ -583,7 +728,7 @@ async fn wait_for_job(
                     "failed" if view.error.is_some() => {
                         bail!("job {id}: {}", view.error.unwrap_or_default())
                     }
-                    _ => print_result(client.result(id).await?, timings),
+                    _ => print_result(reconnect(|| client.result(id)).await?, timings),
                 };
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -593,7 +738,7 @@ async fn wait_for_job(
         result = result => result,
         signal = tokio::signal::ctrl_c() => {
             signal.context("waiting for interrupt")?;
-            if cancel_on_interrupt { client.cancel(id).await?; }
+            if cancel_on_interrupt { reconnect(|| client.cancel(id)).await?; }
             Ok(130)
         }
     }

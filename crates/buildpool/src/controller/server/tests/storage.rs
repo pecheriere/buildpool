@@ -127,15 +127,29 @@ read_role = "arn:aws:iam::123456789012:role/blob-reader"
 
     let mut waiting = valid;
     waiting["options"] = json!({"spot_retries": 1, "wait_for_slot": {"secs":1,"nanos":0}});
-    let (status, body) = send_to(
+    let request = waiting.to_string();
+    let (status, body) = send_request(
         state.clone(),
         reqwest::Method::POST,
-        "/v1/storage-jobs",
-        &waiting.to_string(),
+        "/v1/submissions/storage",
+        &request,
+        TOKEN,
+        Some("storage:ci:1"),
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let view: JobView = serde_json::from_str(&body).unwrap();
+    let (status, body) = send_request(
+        state.clone(),
+        reqwest::Method::POST,
+        "/v1/submissions/storage",
+        &request,
+        TOKEN,
+        Some("storage:ci:1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<JobView>(&body).unwrap().id, view.id);
     let submitted = u64::try_from(view.submitted_ms).unwrap();
     state
         .database
