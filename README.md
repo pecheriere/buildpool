@@ -135,6 +135,10 @@ rollback and suppresses unattended retries of that intent. A lost or
 ambiguous response keeps the worker fenced while reconciliation checks the
 same instance.
 
+`GET /{generation}/retire/{instance-id}?worker_generation=...` reports
+`definitively_rejected` for the exact fleet and worker generations.
+The status remains available while the fleet has no ready spare.
+
 For a planned replacement, write the drained status's `generation` and
 `paused_since_ms` plus the original SQLite file's `database_device` and
 `database_inode` as a JSON object at the location configured by

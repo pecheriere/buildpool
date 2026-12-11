@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    extract::{DefaultBodyLimit, Path, Query, State, rejection::JsonRejection},
     http::StatusCode,
     routing::{get, post, put},
 };
@@ -37,7 +37,9 @@ pub(super) fn router() -> Router<App> {
         )
         .route(
             "/v1/maintenance/fleets/{fleet}/{generation}/retire/{instance}",
-            post(retirement).layer(DefaultBodyLimit::max(1024)),
+            get(retirement_status)
+                .post(retirement)
+                .layer(DefaultBodyLimit::max(1024)),
         )
 }
 
@@ -51,9 +53,10 @@ async fn capabilities(
     if state.database.fleet_runtime_status(&name)?.is_none() || !group.counts_instances {
         return Err(unknown());
     }
-    Ok(Json(
-        serde_json::json!({"controller_owned_replacement": true}),
-    ))
+    Ok(Json(serde_json::json!({
+        "controller_owned_replacement": true,
+        "retirement_status": true
+    })))
 }
 
 #[derive(Deserialize)]
@@ -89,6 +92,37 @@ async fn capacity(
 struct RetirementRequest {
     worker_generation: NonZeroU32,
     spare_instance_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetirementStatusQuery {
+    worker_generation: NonZeroU32,
+}
+
+async fn retirement_status(
+    State(state): State<App>,
+    Path((fleet, generation, instance)): Path<(String, NonZeroU32, String)>,
+    Query(query): Query<RetirementStatusQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    validate_name(&fleet)?;
+    if !instance_id(&instance) {
+        return Err(invalid("invalid fleet retirement instance ID"));
+    }
+    let pool = state.pool.read().await;
+    let group = pool.fleet_group_name(&fleet).ok_or_else(unknown)?;
+    let rejected = state.database.fleet_retirement_rejected(
+        group,
+        generation,
+        &instance,
+        query.worker_generation,
+    )?;
+    Ok(Json(serde_json::json!({
+        "generation": generation,
+        "instance_id": instance,
+        "worker_generation": query.worker_generation,
+        "definitively_rejected": rejected,
+    })))
 }
 
 async fn retirement(

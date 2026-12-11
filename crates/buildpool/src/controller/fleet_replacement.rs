@@ -288,6 +288,29 @@ impl Database {
         })
     }
 
+    pub(super) fn fleet_retirement_rejected(
+        &self,
+        group: &str,
+        generation: NonZeroU32,
+        instance: &str,
+        worker_generation: NonZeroU32,
+    ) -> Result<bool> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM fleet_replacement_intent AS intent
+                    JOIN fleet_runtime AS policy USING(fleet_group,generation)
+                    JOIN fleet_replacement_rejection AS rejection USING(fleet_group,instance)
+                    WHERE intent.fleet_group=?1 AND intent.generation=?2 AND intent.instance=?3
+                      AND intent.worker_generation=?4 AND NOT intent.finished
+                      AND intent.last_request_ms IS NULL
+                 )",
+                params![group, generation, instance, worker_generation],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub(crate) fn fleet_replacement(&self, group: &str, actual: &Group) -> Result<Replacement> {
         self.transaction(|tx| {
             let floor: u32 = tx.query_row(

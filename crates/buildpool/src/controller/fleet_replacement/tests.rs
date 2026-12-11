@@ -401,6 +401,7 @@ async fn stop_cancels_a_definite_rejection_but_keeps_ambiguous_retirement_fenced
         let dir = tempfile::tempdir().unwrap();
         let database = Database::open(&dir.path().join("fleet.sqlite"), CONFIG).unwrap();
         let worker_fence = NonZeroU32::new(7).unwrap();
+        let fleet_fence = NonZeroU32::new(2).unwrap();
         request_retirement(&database, &group(), worker_fence);
         let intent = database
             .fleet_replacement(GROUP, &group())
@@ -424,6 +425,23 @@ async fn stop_cancels_a_definite_rejection_but_keeps_ambiguous_retirement_fenced
             .retirement
             .unwrap();
         assert_eq!(durable.definitively_rejected, rejected);
+        assert_eq!(
+            database
+                .fleet_retirement_rejected(GROUP, fleet_fence, FIRST, worker_fence)
+                .unwrap(),
+            rejected
+        );
+        for (fleet, instance, worker) in [
+            (NonZeroU32::MIN, FIRST, worker_fence),
+            (fleet_fence, SECOND, worker_fence),
+            (fleet_fence, FIRST, NonZeroU32::MIN),
+        ] {
+            assert!(
+                !database
+                    .fleet_retirement_rejected(GROUP, fleet, instance, worker)
+                    .unwrap()
+            );
+        }
         let later = database
             .start_replacement_request(GROUP, &group(), &durable, i64::MAX)
             .unwrap();
@@ -452,6 +470,11 @@ async fn stop_cancels_a_definite_rejection_but_keeps_ambiguous_retirement_fenced
                     .unwrap()
                     .retirement
                     .is_none()
+            );
+            assert!(
+                !database
+                    .fleet_retirement_rejected(GROUP, fleet_fence, FIRST, worker_fence)
+                    .unwrap()
             );
         } else {
             assert!(stop.is_err());
