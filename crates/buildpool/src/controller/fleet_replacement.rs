@@ -25,6 +25,12 @@ CREATE TABLE IF NOT EXISTS fleet_replacement_intent (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_fleet_replacement_intent
     ON fleet_replacement_intent(fleet_group) WHERE NOT finished;
+CREATE TABLE IF NOT EXISTS fleet_replacement_rejection (
+    fleet_group TEXT NOT NULL,
+    instance TEXT NOT NULL,
+    PRIMARY KEY(fleet_group,instance),
+    FOREIGN KEY(fleet_group,instance) REFERENCES fleet_replacement_intent(fleet_group,instance) ON DELETE CASCADE
+);
 CREATE TRIGGER IF NOT EXISTS guard_worker_fleet_retirement
 BEFORE UPDATE OF generation,paused_ms ON worker_maintenance
 WHEN OLD.paused_ms IS NOT NULL AND (OLD.generation IS NOT NEW.generation OR NEW.paused_ms IS NULL)
@@ -55,6 +61,12 @@ pub(crate) struct Retirement {
     pub spare_instance: String,
     generation: NonZeroU32,
     worker_generation: NonZeroU32,
+    pub definitively_rejected: bool,
+}
+
+pub(crate) struct RetirementAttempt {
+    at: i64,
+    had_prior_request: bool,
 }
 
 #[derive(Default)]
@@ -238,6 +250,7 @@ impl Database {
             spare_instance: spare_instance.into(),
             generation,
             worker_generation,
+            definitively_rejected: false,
         };
         self.transaction(|tx| {
             if fleet_runtime::policy(tx, group)?.is_none_or(|policy| policy.generation != generation) {
@@ -283,14 +296,17 @@ impl Database {
                 |row| row.get(0),
             ).optional()?.unwrap_or(0);
             let retirement = tx.query_row(
-                "SELECT instance,spare_instance,generation,worker_generation FROM fleet_replacement_intent
-                 WHERE fleet_group=?1 AND NOT finished",
+                "SELECT instance,spare_instance,generation,worker_generation,
+                        EXISTS(SELECT 1 FROM fleet_replacement_rejection AS rejected
+                               WHERE rejected.fleet_group=intent.fleet_group AND rejected.instance=intent.instance)
+                 FROM fleet_replacement_intent AS intent WHERE fleet_group=?1 AND NOT finished",
                 [group],
                 |row| Ok(Retirement {
                     instance: row.get(0)?,
                     spare_instance: row.get(1)?,
                     generation: row.get(2)?,
                     worker_generation: row.get(3)?,
+                    definitively_rejected: row.get(4)?,
                 }),
             ).optional()?;
             if let Some(intent) = &retirement
@@ -312,18 +328,26 @@ impl Database {
         actual: &Group,
         intent: &Retirement,
         now: i64,
-    ) -> Result<bool> {
+    ) -> Result<Option<RetirementAttempt>> {
         self.transaction(|tx| {
             if !can_retire(tx, group, actual, intent)? {
-                return Ok(false);
+                return Ok(None);
             }
+            let had_prior_request: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fleet_replacement_intent WHERE fleet_group=?1
+                               AND instance=?2 AND last_request_ms IS NOT NULL)",
+                params![group, intent.instance],
+                |row| row.get(0),
+            )?;
             // A lost response is retried only for the same instance ID, without
             // decrementing desired capacity. Wait for provider inventory first.
-            Ok(tx.execute(
+            let marked = tx.execute(
                 "UPDATE fleet_replacement_intent SET last_request_ms=?4
                  WHERE fleet_group=?1 AND instance=?2 AND generation=?3 AND NOT finished
                    AND (last_request_ms IS NULL OR last_request_ms<=?4-30000)
-                   AND spare_instance=?5 AND worker_generation=?6",
+                   AND spare_instance=?5 AND worker_generation=?6
+                   AND NOT EXISTS(SELECT 1 FROM fleet_replacement_rejection
+                                  WHERE fleet_group=?1 AND instance=?2)",
                 params![
                     group,
                     intent.instance,
@@ -332,7 +356,41 @@ impl Database {
                     intent.spare_instance,
                     intent.worker_generation,
                 ],
-            )? == 1)
+            )? == 1;
+            Ok(marked.then_some(RetirementAttempt {
+                at: now,
+                had_prior_request,
+            }))
+        })
+    }
+
+    pub(crate) fn reject_replacement_request(
+        &self,
+        group: &str,
+        intent: &Retirement,
+        attempt: RetirementAttempt,
+    ) -> Result<()> {
+        if attempt.had_prior_request {
+            // This rejection cannot settle an older request with a lost reply.
+            return Ok(());
+        }
+        self.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE fleet_replacement_intent SET last_request_ms=NULL
+                 WHERE fleet_group=?1 AND instance=?2 AND generation=?3 AND NOT finished
+                   AND last_request_ms=?4 AND spare_instance=?5 AND worker_generation=?6",
+                params![
+                    group, intent.instance, intent.generation, attempt.at,
+                    intent.spare_instance, intent.worker_generation,
+                ],
+            )?;
+            if changed == 1 {
+                tx.execute(
+                    "INSERT OR IGNORE INTO fleet_replacement_rejection(fleet_group,instance) VALUES (?1,?2)",
+                    params![group, intent.instance],
+                )?;
+            }
+            Ok(())
         })
     }
 }

@@ -1,12 +1,13 @@
 use crate::{
-    aws::{Group, LaunchTemplate, Member},
+    aws::{Group, LaunchTemplate, Member, RetirementRequestOutcome},
     controller::{
         Database, WorkerRuntimeObservation, WorkerRuntimeOutcome, WorkerRuntimePlan,
         fleet_runtime::FleetRuntimePlan,
     },
-    fleet::RECONCILE_GATE,
+    fleet::{RECONCILE_GATE, dispatch_replacement},
+    slots::Slots,
 };
-use std::num::NonZeroU32;
+use std::{cell::Cell, num::NonZeroU32};
 
 const GROUP: &str = "codex-test-fleet";
 const OLD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -199,11 +200,13 @@ fn competing_retirements_select_one_drained_tail_with_a_verified_spare_bp_dwb_3_
         database
             .start_replacement_request(GROUP, &actual, &retirement, 1000)
             .unwrap()
+            .is_some()
     );
     assert!(
-        !database
+        database
             .start_replacement_request(GROUP, &actual, &retirement, 1200)
             .unwrap()
+            .is_none()
     );
     assert!(
         database
@@ -223,9 +226,10 @@ fn competing_retirements_select_one_drained_tail_with_a_verified_spare_bp_dwb_3_
             .is_none()
     );
     assert!(
-        !database
+        database
             .start_replacement_request(GROUP, &actual, &retirement, 40000)
             .unwrap()
+            .is_none()
     );
 }
 
@@ -279,6 +283,7 @@ fn retirement_can_recover_with_another_spare_or_cancel_before_an_aws_request_bp_
         database
             .start_replacement_request(GROUP, &actual, &intent, 1000)
             .unwrap()
+            .is_some()
     );
     assert!(
         database
@@ -321,13 +326,142 @@ fn retirement_can_recover_with_another_spare_or_cancel_before_an_aws_request_bp_
         .unwrap();
     assert_eq!(revised.spare_instance, OTHER_SPARE);
     assert!(
-        !database
+        database
             .start_replacement_request(GROUP, &actual, &revised, 1500)
             .unwrap()
+            .is_none()
     );
     assert!(
         database
             .start_replacement_request(GROUP, &actual, &revised, 32000)
             .unwrap()
+            .is_some()
     );
+}
+
+fn request_retirement(database: &Database, actual: &Group, worker_fence: NonZeroU32) {
+    let generation = transition(database, actual);
+    prove(database, generation, &member(FIRST, "1"), OLD);
+    prove(database, generation, &member(SPARE, "2"), NEW);
+    drain(database, worker_fence, FIRST);
+    assert!(
+        database
+            .request_fleet_retirement(GROUP, generation, actual, FIRST, worker_fence, SPARE)
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn stale_spare_observation_cannot_start_an_aws_retirement_bp_dwb_3_7() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(&dir.path().join("fleet.sqlite"), CONFIG).unwrap();
+    let actual = group();
+    request_retirement(&database, &actual, NonZeroU32::new(7).unwrap());
+    let intent = database
+        .fleet_replacement(GROUP, &actual)
+        .unwrap()
+        .retirement
+        .unwrap();
+    let slots = Slots::Sqlite(database.clone());
+    let _reconcile = slots.exclusive(RECONCILE_GATE).unwrap().unwrap();
+    let calls = Cell::new(0);
+    let mut missing = group();
+    missing.members.retain(|member| member.id != SPARE);
+    dispatch_replacement(
+        &slots,
+        GROUP,
+        3,
+        &intent,
+        async {
+            assert!(!database.gate(RECONCILE_GATE).unwrap());
+            assert!(!database.gate(&format!("ec2-{SPARE}")).unwrap());
+            Ok(missing)
+        },
+        async {
+            calls.set(calls.get() + 1);
+            Ok(RetirementRequestOutcome::Accepted)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.get(), 0);
+    dispatch_replacement(&slots, GROUP, 3, &intent, async { Ok(actual) }, async {
+        assert!(!database.gate(&format!("ec2-{SPARE}")).unwrap());
+        calls.set(calls.get() + 1);
+        Ok(RetirementRequestOutcome::Accepted)
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+}
+
+#[tokio::test]
+async fn stop_cancels_a_definite_rejection_but_keeps_ambiguous_retirement_fenced_bp_dwb_3_7() {
+    for rejected in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(&dir.path().join("fleet.sqlite"), CONFIG).unwrap();
+        let worker_fence = NonZeroU32::new(7).unwrap();
+        request_retirement(&database, &group(), worker_fence);
+        let intent = database
+            .fleet_replacement(GROUP, &group())
+            .unwrap()
+            .retirement
+            .unwrap();
+        let slots = Slots::Sqlite(database.clone());
+        let _reconcile = slots.exclusive(RECONCILE_GATE).unwrap().unwrap();
+        let sent = dispatch_replacement(&slots, GROUP, 3, &intent, async { Ok(group()) }, async {
+            if rejected {
+                Ok(RetirementRequestOutcome::Rejected)
+            } else {
+                Err(anyhow::anyhow!("provider reply was lost"))
+            }
+        })
+        .await;
+        assert_eq!(sent.is_ok(), rejected);
+        let durable = database
+            .fleet_replacement(GROUP, &group())
+            .unwrap()
+            .retirement
+            .unwrap();
+        assert_eq!(durable.definitively_rejected, rejected);
+        let later = database
+            .start_replacement_request(GROUP, &group(), &durable, i64::MAX)
+            .unwrap();
+        if rejected {
+            assert!(later.is_none());
+        } else {
+            // This later rejection is about the retry, not the earlier lost reply.
+            database
+                .reject_replacement_request(GROUP, &durable, later.unwrap())
+                .unwrap();
+        }
+        let restored = WorkerRuntimeObservation {
+            outcome: WorkerRuntimeOutcome::Rollback,
+            observed_runtime_sha256: OLD.into(),
+        };
+        let stop = database.finish_worker_runtime_rollout(
+            &format!("ec2-{FIRST}"),
+            worker_fence,
+            &restored,
+        );
+        if rejected {
+            assert!(stop.unwrap().is_some());
+            assert!(
+                database
+                    .fleet_replacement(GROUP, &group())
+                    .unwrap()
+                    .retirement
+                    .is_none()
+            );
+        } else {
+            assert!(stop.is_err());
+            assert!(
+                database
+                    .fleet_replacement(GROUP, &group())
+                    .unwrap()
+                    .retirement
+                    .is_some()
+            );
+        }
+    }
 }

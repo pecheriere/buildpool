@@ -7,7 +7,7 @@ mod fleet_replacement;
 #[cfg(feature = "engine")]
 mod fleet_runtime;
 #[cfg(feature = "engine")]
-pub(crate) use fleet_replacement::{Replacement, Retirement};
+pub(crate) use fleet_replacement::{Replacement, Retirement, RetirementAttempt};
 mod protocol;
 #[cfg(feature = "engine")]
 mod server;

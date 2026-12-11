@@ -1,6 +1,10 @@
 use crate::config::{AwsConfig, instance_id};
 use anyhow::{Context, Result, bail, ensure};
 use aws_config::{BehaviorVersion, Region};
+use aws_sdk_autoscaling::{
+    config::{Builder as AutoScalingConfig, retry::RetryConfig},
+    types::MixedInstancesPolicy,
+};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -29,6 +33,11 @@ pub(crate) struct Group {
     pub counts_instances: bool,
 }
 
+pub(crate) enum RetirementRequestOutcome {
+    Accepted,
+    Rejected,
+}
+
 #[derive(Clone)]
 pub(crate) struct Member {
     pub id: String,
@@ -53,6 +62,73 @@ fn launch_template(
         id: id.into(),
         version: version.into(),
     })
+}
+
+fn instance_capacity_units(capacity_type: Option<&str>) -> bool {
+    capacity_type.is_none_or(|unit| unit == "units")
+}
+
+fn counts_instances(capacity_type: Option<&str>, mixed: Option<&MixedInstancesPolicy>) -> bool {
+    instance_capacity_units(capacity_type)
+        && mixed.is_none_or(|policy| {
+            policy.launch_template().is_some_and(|template| {
+                template.launch_template_specification().is_some()
+                    && template.overrides().iter().all(|entry| {
+                        entry.instance_requirements().is_none()
+                            && entry.weighted_capacity().is_none_or(|weight| weight == "1")
+                    })
+            })
+        })
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::counts_instances;
+    use aws_sdk_autoscaling::types::{
+        InstanceRequirements, LaunchTemplate, LaunchTemplateOverrides, LaunchTemplateSpecification,
+        MixedInstancesPolicy,
+    };
+
+    #[test]
+    fn replacement_requires_unambiguous_instance_capacity_bp_dwb_3_7() {
+        let fixed = LaunchTemplateOverrides::builder()
+            .instance_type("m7a.large")
+            .build();
+        let weighted = LaunchTemplateOverrides::builder()
+            .instance_type("m7a.large")
+            .weighted_capacity("2")
+            .build();
+        let attributes = LaunchTemplateOverrides::builder()
+            .instance_requirements(InstanceRequirements::builder().build())
+            .build();
+        for (capacity, entry, allowed) in [
+            (None, fixed.clone(), true),
+            (Some("units"), fixed.clone(), true),
+            (Some("vcpu"), fixed.clone(), false),
+            (Some("memory-mib"), fixed, false),
+            (Some("units"), weighted, false),
+            (Some("units"), attributes, false),
+        ] {
+            let template = LaunchTemplate::builder()
+                .launch_template_specification(
+                    LaunchTemplateSpecification::builder()
+                        .launch_template_id("lt-12345678")
+                        .version("1")
+                        .build(),
+                )
+                .overrides(entry)
+                .build();
+            let policy = MixedInstancesPolicy::builder()
+                .launch_template(template)
+                .build();
+            assert_eq!(counts_instances(capacity, Some(&policy)), allowed);
+        }
+        assert!(counts_instances(None, None));
+        assert!(!counts_instances(
+            Some("units"),
+            Some(&MixedInstancesPolicy::builder().build())
+        ));
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,10 +245,9 @@ impl Aws {
             .iter()
             .find(|group| group.auto_scaling_group_name() == Some(name))
             .with_context(|| format!("Auto Scaling group {name} was not found"))?;
+        let capacity_type = group.desired_capacity_type();
         ensure!(
-            group
-                .desired_capacity_type()
-                .is_none_or(|unit| unit == "units"),
+            instance_capacity_units(capacity_type),
             "Auto Scaling group {name} must use instance-count capacity"
         );
         let members = group
@@ -204,16 +279,7 @@ impl Aws {
                 .context("missing ASG maximum size")?
                 .try_into()?,
             members,
-            counts_instances: group
-                .mixed_instances_policy()
-                .and_then(|mixed| mixed.launch_template())
-                .is_none_or(|template| {
-                    template.overrides().iter().all(|overrides| {
-                        overrides
-                            .weighted_capacity()
-                            .is_none_or(|weight| weight == "1")
-                    })
-                }),
+            counts_instances: counts_instances(capacity_type, group.mixed_instances_policy()),
         })
     }
 
@@ -229,22 +295,46 @@ impl Aws {
     }
 
     pub(crate) async fn retire(&self, id: &str) -> Result<()> {
-        self.terminate(id, true).await
-    }
-
-    pub(crate) async fn retire_for_replacement(&self, id: &str) -> Result<()> {
-        self.terminate(id, false).await
-    }
-
-    async fn terminate(&self, id: &str, decrement: bool) -> Result<()> {
         self.scaling
             .terminate_instance_in_auto_scaling_group()
             .instance_id(id)
-            .should_decrement_desired_capacity(decrement)
+            .should_decrement_desired_capacity(true)
             .send()
             .await
             .with_context(|| format!("scaling in EC2 instance {id}"))?;
         Ok(())
+    }
+
+    pub(crate) async fn retire_for_replacement(
+        &self,
+        id: &str,
+    ) -> Result<RetirementRequestOutcome> {
+        // The controller journals attempts. An SDK retry could hide an
+        // ambiguous earlier result behind a later definitive rejection.
+        let result = self
+            .scaling
+            .terminate_instance_in_auto_scaling_group()
+            .instance_id(id)
+            .should_decrement_desired_capacity(false)
+            .customize()
+            .config_override(AutoScalingConfig::new().retry_config(RetryConfig::disabled()))
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(RetirementRequestOutcome::Accepted),
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(|service| service.is_scaling_activity_in_progress_fault()) =>
+            {
+                // AWS explicitly documents that the operation can't be
+                // performed when a scaling activity is already in progress.
+                Ok(RetirementRequestOutcome::Rejected)
+            }
+            Err(error) => {
+                Err(error).with_context(|| format!("retiring EC2 instance {id} for replacement"))
+            }
+        }
     }
 
     pub(crate) async fn notices(

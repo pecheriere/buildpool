@@ -1,7 +1,7 @@
 use crate::{
     Worker,
     aws::{Group, Member},
-    controller::{Database, Replacement, Retirement},
+    controller::{Database, Replacement, Retirement, RetirementAttempt},
     fleet::FleetMembership,
     queue::Request,
 };
@@ -274,12 +274,24 @@ impl Slots {
         actual: &Group,
         intent: &Retirement,
         now: i64,
-    ) -> Result<bool> {
+    ) -> Result<Option<RetirementAttempt>> {
         match self {
-            Self::Files(_) => Ok(false),
+            Self::Files(_) => Ok(None),
             Self::Sqlite(database) => {
                 database.start_replacement_request(group, actual, intent, now)
             }
+        }
+    }
+
+    pub(crate) fn reject_replacement_request(
+        &self,
+        group: &str,
+        intent: &Retirement,
+        attempt: RetirementAttempt,
+    ) -> Result<()> {
+        match self {
+            Self::Files(_) => Ok(()),
+            Self::Sqlite(database) => database.reject_replacement_request(group, intent, attempt),
         }
     }
 

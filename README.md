@@ -129,6 +129,12 @@ controller journals and rechecks that intent before retiring the member
 without reducing desired capacity. Release the reservation with
 `{"reserve":false}` after the transition settles.
 
+Retirement uses a fresh fleet observation while holding the spare worker
+gate. A definitive AWS rejection of the first request allows verified
+rollback and suppresses unattended retries of that intent. A lost or
+ambiguous response keeps the worker fenced while reconciliation checks the
+same instance.
+
 For a planned replacement, write the drained status's `generation` and
 `paused_since_ms` plus the original SQLite file's `database_device` and
 `database_inode` as a JSON object at the location configured by
