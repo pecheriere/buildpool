@@ -180,7 +180,11 @@ Controller clients can safely repeat a submission after a lost response.
 `Idempotency-Key` header. Use the same key and identical JSON request bytes on
 retry. A replay returns the original job ID, even after restart. A key bound to
 another request returns HTTP 409. `GET /v1/submissions/job/{key}` recovers the job
-without submitting work and returns JSON `null` for an unclaimed key.
+without submitting work and returns JSON `null` when no job has been accepted.
+`DELETE /v1/submissions/job/{key}` cancels an accepted job and returns its
+current state. If no job has been accepted, DELETE reserves the key permanently
+against future submissions and returns JSON `null`. Subsequent POSTs using
+that key return HTTP 410.
 The CLI negotiates this support before a new
 submission and generates a key, or takes an explicit `--idempotency-key` for a
 caller that needs to retry across CLI invocations.
