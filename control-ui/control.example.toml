@@ -1,0 +1,13 @@
+# The console listens on 127.0.0.1. Only add this Mac's own Serve hostname here.
+listen_port = 7380
+tailscale_hosts = []
+
+[[controllers]]
+label = "Builds"
+url = "http://127.0.0.1:7347"
+token_env = "BUILDPOOL_BUILDS_OBSERVER_TOKEN"
+
+[[controllers]]
+label = "CI"
+url = "https://ci-controller.example.ts.net:8443"
+token_env = "BUILDPOOL_CI_OBSERVER_TOKEN"

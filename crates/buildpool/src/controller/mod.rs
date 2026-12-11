@@ -20,5 +20,6 @@ pub use protocol::{
 };
 #[cfg(feature = "engine")]
 pub use server::{
-    ServeOptions, StartupPause, serve, serve_with_maintenance, serve_with_startup_pause,
+    ServeOptions, StartupPause, serve, serve_with_maintenance, serve_with_observer,
+    serve_with_startup_pause,
 };

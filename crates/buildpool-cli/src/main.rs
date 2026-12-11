@@ -330,6 +330,11 @@ async fn run(cli: Cli) -> Result<u8> {
                 Err(std::env::VarError::NotPresent) => None,
                 Err(error) => return Err(error).context("reading BUILDPOOL_MAINTENANCE_TOKEN"),
             };
+            let observer_token = match std::env::var("BUILDPOOL_OBSERVER_TOKEN") {
+                Ok(token) => Some(token),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(error) => return Err(error).context("reading BUILDPOOL_OBSERVER_TOKEN"),
+            };
             let options = ServeOptions {
                 address: listen,
                 database: database.unwrap_or_else(|| state.join("controller.sqlite")),
@@ -344,17 +349,8 @@ async fn run(cli: Cli) -> Result<u8> {
                 .map(startup_pause)
                 .transpose()?
                 .flatten();
-            if let Some(pause) = pause {
-                controller::serve_with_startup_pause(
-                    options,
-                    maintenance_token
-                        .context("a startup pause requires BUILDPOOL_MAINTENANCE_TOKEN")?,
-                    pause,
-                )
+            controller::serve_with_observer(options, maintenance_token, pause, observer_token)
                 .await?;
-            } else {
-                controller::serve_with_maintenance(options, maintenance_token).await?;
-            }
             Ok(0)
         }
         Action::Jobs { action } => {

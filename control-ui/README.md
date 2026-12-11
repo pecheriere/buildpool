@@ -1,0 +1,46 @@
+# Buildpool control console
+
+The console shows recent jobs, queues, leases, worker health, utilization, and estimated AWS compute across Buildpool controllers. It serves a responsive single-page UI from the Mac over loopback. Tailscale Serve can publish that loopback address to your tailnet. Buildpool scheduling and credentials stay on their existing hosts.
+
+## Connect controllers
+
+Use Buildpool controllers that support `/v1/observer`. Start each controller with a distinct `BUILDPOOL_OBSERVER_TOKEN` of at least 24 printable, non-whitespace characters in its service environment. Select it for a `controller` entry through an environment variable on the Mac. Keep observer tokens in the service secret store or inject them with your existing 1Password setup. Use different tokens for job submission and maintenance.
+
+Use a loopback URL for the controller on the Mac. For a controller on another host, use an HTTPS origin reachable from the Mac across the tailnet, or use an authenticated tunnel that terminates at a loopback port. Restrict controller access to the Mac where possible. A controller URL names the origin, without a path. The console queries two fixed routes and rejects redirects. It handles controller downtime independently and marks the last available data stale.
+
+Copy `control.example.toml` to a local configuration file and fill in the connection labels and origins. Python 3.11 or later is required. The gateway uses the standard library.
+
+```sh
+python3 control-ui/serve.py --config /path/to/control.toml
+```
+
+The browser connects to `http://127.0.0.1:7380` by default. Run the gateway under your Mac service manager when it should survive user logouts or restarts. Keep its working configuration and secret injection with that service.
+
+## Access from a phone
+
+Add the Mac's exact MagicDNS hostname, without the port, to `tailscale_hosts`. Use a Serve port that is free on the Mac. For example, this exposes the console over tailnet HTTPS on port 8443.
+
+```sh
+tailscale serve --bg --https=8443 http://127.0.0.1:7380
+```
+
+Use the Serve URL on the phone. The console relies on tailnet policy for access and has no separate login. Restrict access to the devices and people allowed to see the Buildpool data. The console expects to serve from the origin root. [Tailscale Serve reference](https://tailscale.com/docs/reference/tailscale-cli/serve)
+
+## Interpret the data
+
+- Worker state and active leases are separate. The lease-free count covers observed up workers with no leases that are not draining, retiring, or paused. A lease-free host may still be waiting for engine admission checks.
+- The dashboard uses the browser's local calendar day. The success denominator includes completed successes, failures, and interruptions. Cancellations are reported separately. Job results reflect Buildpool's work. For example, a CI job can successfully build a test archive before GitHub runs the tests.
+- The compute run rate uses the active AWS workers and the latest known rates. Spend today accrues over observed running time. The end-of-day projection assumes today's current rate holds. Spot estimates use the instance type and Availability Zone. On-Demand estimates use published AWS Price List rates. Compute excludes EBS, data transfer, discounts, taxes, and Mac operating costs. Missing prices and observation gaps leave the total partial.
+- Resource samples carry their age and coverage. p95 describes the observed samples for that worker. Aggregating worker p95s does not produce a valid fleet p95.
+
+### AWS data sources
+
+The controller uses its existing region and AWS credentials to find EC2 instances and Auto Scaling group members. Install AWS CLI v2 on an observing AWS controller for CloudWatch and On-Demand price lookups. Its role needs read access for `ec2:DescribeInstances`, `autoscaling:DescribeAutoScalingGroups`, `ec2:DescribeSpotPriceHistory`, `pricing:GetProducts`, and `cloudwatch:GetMetricData`. Published On-Demand rates come from the AWS Price List endpoint independently of the fleet's region. [AWS Price List API](https://docs.aws.amazon.com/aws-cost-management/latest/APIReference/API_pricing_GetProducts.html) · [EC2 Spot price history](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_DescribeSpotPriceHistory.html)
+
+EC2 basic monitoring is typically five-minute CPU data. Detailed monitoring, where enabled, publishes at one-minute resolution. For EC2 memory, publish `CWAgent` `mem_used_percent` with only `InstanceId` as its dimension. Install the CloudWatch agent as part of your worker bootstrap and give its role permission to publish the metric. AWS memory stays unavailable when the worker does not publish it. [EC2 monitoring](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/using-cloudwatch.html) · [CloudWatch agent configuration](https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/CloudWatch-Agent-Configuration-File-Details.html)
+
+On the Mac, the observing controller can sample an already-running local Colima guest when its configured Docker endpoint identifies the guest. Ensure `docker` and `colima` are available in its service environment. Observing a stopped guest does not start it.
+
+## Test the gateway
+
+The gateway tests use loopback HTTP, including failed controller reads, redirect handling, and unsupported request methods. Run them from this directory with `python3 -m unittest -v`.
