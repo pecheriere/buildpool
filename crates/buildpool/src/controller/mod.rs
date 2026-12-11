@@ -2,6 +2,8 @@
 mod client;
 #[cfg(feature = "engine")]
 mod database;
+#[cfg(feature = "engine")]
+mod fleet_runtime;
 mod protocol;
 #[cfg(feature = "engine")]
 mod server;

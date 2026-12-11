@@ -194,7 +194,6 @@ CREATE TABLE IF NOT EXISTS job_submissions (
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
     job_id INTEGER NOT NULL REFERENCES jobs(id)
 );
-PRAGMA user_version = 1;
 "#;
 
 pub(super) fn timestamp_ms(value: u64) -> i64 {
@@ -343,9 +342,13 @@ impl Database {
         }
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version <= 1, "database uses a newer schema version");
+        ensure!(version <= 2, "database uses a newer schema version");
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(super::fleet_runtime::SCHEMA)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if version == 0 {
+            tx.pragma_update(None, "user_version", 1)?;
+        }
         let previous: Option<String> = tx
             .query_row("SELECT toml FROM config WHERE id=1", [], |row| row.get(0))
             .optional()?;
@@ -486,6 +489,9 @@ impl Database {
             let busy: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','scheduling','running','cancelling'))",[],|row|row.get(0))?;
             if busy { return Ok(None); }
+            if !super::fleet_runtime::preserves_enrolled_groups(tx, contents)? {
+                return Ok(None);
+            }
             let count = tx.execute(
                 "UPDATE config SET version=version+1,toml=?1 WHERE id=1 AND version=?2", params![contents, expected],
             )?;

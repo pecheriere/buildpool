@@ -121,7 +121,17 @@ impl Pool {
                                 .target
                                 .as_ref()
                                 .is_some_and(|target| target.slot_resources.is_some());
-                            let slot = if resource_worker {
+                            let fleet = candidate
+                                .target
+                                .as_ref()
+                                .and_then(|target| target.fleet.as_ref());
+                            let slot = if let Some(fleet) = fleet {
+                                self.slots.try_acquire_for_worker(
+                                    &candidate.worker,
+                                    if resource_worker { excluded } else { &[] },
+                                    Some(fleet),
+                                )?
+                            } else if resource_worker {
                                 self.slots
                                     .try_acquire_excluding(&candidate.worker, excluded)?
                             } else {

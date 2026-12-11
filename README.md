@@ -98,6 +98,26 @@ and the observed predecessor's `observed_runtime_sha256` to the runtime
 endpoint's `/drain` subroute. A runtime hash alone is insufficient. A
 downgraded controller can conservatively leave this verification pending.
 
+### Runtime verification for AWS fleets
+
+An operator can enroll a configured AWS fleet through the maintenance-only
+`/v1/maintenance/fleets/{fleet}` endpoint, using the fleet's configuration name.
+Send the baseline `current_runtime_sha256` with a `PUT` to
+`/{generation}`. Enrolled members require a proof before leasing jobs.
+After independently verifying a live member, send
+`observed_runtime_sha256` and `launch_template` with its exact `id` and
+numbered `version` to `POST /{generation}/members/{instance-id}`. The
+controller checks membership and launch template against AWS. A healthy AWS
+instance alone does not qualify.
+
+Start a transition with a higher generation, the current runtime digest,
+and `candidate_runtime_sha256`. Verified members on either runtime can
+serve jobs during the transition. Drain the runtime being removed before
+sending `{"outcome":"activate"}` or `{"outcome":"rollback"}` to
+`POST /{generation}`. The controller refuses to settle a transition while
+an incompatible worker holds a lease. Enrolling a fleet requires a controller
+version that understands fleet verification on subsequent restarts.
+
 For a planned replacement, write the drained status's `generation` and
 `paused_since_ms` plus the original SQLite file's `database_device` and
 `database_inode` as a JSON object at the location configured by

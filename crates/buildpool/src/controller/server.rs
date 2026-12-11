@@ -33,6 +33,7 @@ use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
+mod fleet_runtime;
 mod maintenance;
 mod observer;
 mod submission;
@@ -438,7 +439,7 @@ async fn put_config(
         .ok_or_else(|| {
             ApiError(
                 StatusCode::CONFLICT,
-                "config version changed or jobs are still active".into(),
+                "config version changed, jobs are active, or an enrolled fleet was removed".into(),
             )
         })?;
     *pool = Arc::new(replacement);

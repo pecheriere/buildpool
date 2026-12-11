@@ -1,4 +1,4 @@
-use crate::{Worker, controller::Database, queue::Request};
+use crate::{Worker, aws::Member, controller::Database, fleet::FleetMembership, queue::Request};
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -171,6 +171,15 @@ impl Slots {
         worker: &Worker,
         excluded: &[u16],
     ) -> Result<Option<Slot>> {
+        self.try_acquire_for_worker(worker, excluded, None)
+    }
+
+    pub(crate) fn try_acquire_for_worker(
+        &self,
+        worker: &Worker,
+        excluded: &[u16],
+        fleet: Option<&FleetMembership>,
+    ) -> Result<Option<Slot>> {
         match self {
             Self::Files(dir) => {
                 let Some(gate) = lock(&dir.join(format!("{}.gate", worker.name)), true)? else {
@@ -204,9 +213,18 @@ impl Slots {
                 }
                 Ok(None)
             }
-            Self::Sqlite(database) => Ok(database
-                .lease(&worker.name, worker.slots.get(), excluded)?
-                .map(|number| Slot {
+            Self::Sqlite(database) => {
+                let number = if let Some(fleet) = fleet {
+                    database.lease_for_worker(
+                        &worker.name,
+                        worker.slots.get(),
+                        excluded,
+                        Some(fleet),
+                    )?
+                } else {
+                    database.lease(&worker.name, worker.slots.get(), excluded)?
+                };
+                Ok(number.map(|number| Slot {
                     worker: worker.clone(),
                     number,
                     _lease: Lease::Sqlite {
@@ -214,7 +232,26 @@ impl Slots {
                         worker: worker.name.clone(),
                         number,
                     },
-                })),
+                }))
+            }
+        }
+    }
+
+    pub(crate) fn observe_fleet_members(&self, group: &str, members: &[Member]) -> Result<()> {
+        match self {
+            Self::Files(_) => Ok(()),
+            Self::Sqlite(database) => database.observe_fleet_members(group, members),
+        }
+    }
+
+    pub(crate) fn fleet_runtime_ready(
+        &self,
+        worker: &str,
+        fleet: Option<&FleetMembership>,
+    ) -> Result<bool> {
+        match self {
+            Self::Files(_) => Ok(true),
+            Self::Sqlite(database) => database.fleet_runtime_ready(worker, fleet),
         }
     }
 

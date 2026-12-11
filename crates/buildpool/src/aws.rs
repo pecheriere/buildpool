@@ -28,9 +28,29 @@ pub(crate) struct Group {
     pub members: Vec<Member>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Member {
     pub id: String,
     pub in_service: bool,
+    pub launch_template: Option<LaunchTemplate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct LaunchTemplate {
+    pub id: String,
+    pub version: String,
+}
+
+fn launch_template(
+    template: &aws_sdk_autoscaling::types::LaunchTemplateSpecification,
+) -> Option<LaunchTemplate> {
+    let id = template.launch_template_id()?;
+    let version = template.version()?;
+    version.parse::<std::num::NonZeroU64>().ok()?;
+    Some(LaunchTemplate {
+        id: id.into(),
+        version: version.into(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +184,7 @@ impl Aws {
                         .lifecycle_state()
                         .is_some_and(|value| value.as_str() == "InService")
                         && instance.health_status() == Some("Healthy"),
+                    launch_template: instance.launch_template().and_then(launch_template),
                 })
             })
             .collect();

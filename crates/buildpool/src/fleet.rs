@@ -1,6 +1,6 @@
 use crate::{
     Market, Provider, SlotResources, Worker,
-    aws::{Aws, Group, InstanceState},
+    aws::{Aws, Group, InstanceState, LaunchTemplate},
     config::{AwsConfig, AwsFleet, AwsInstance},
     queue::{Request, now_ms},
     slots::Slots,
@@ -26,6 +26,14 @@ pub(crate) struct Target {
     pub capacity_requested_ms: Option<u64>,
     #[serde(default)]
     pub fallback_after_seconds: Option<u64>,
+    #[serde(default)]
+    pub fleet: Option<FleetMembership>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct FleetMembership {
+    pub group: String,
+    pub launch_template: Option<LaunchTemplate>,
 }
 
 impl Target {
@@ -46,6 +54,8 @@ impl Target {
 pub(crate) struct Inventory {
     #[serde(default)]
     config: Option<AwsConfig>,
+    #[serde(default)]
+    has_fleet_membership: bool,
     pub refreshed_ms: u64,
     pub candidates: Vec<Candidate>,
 }
@@ -162,7 +172,9 @@ fn candidate(
     slots: &Slots,
     owner: &str,
 ) -> Result<Option<Candidate>> {
-    if slots.worker_flags(&worker.name)?.0 {
+    if slots.worker_flags(&worker.name)?.0
+        || !slots.fleet_runtime_ready(&worker.name, target.fleet.as_ref())?
+    {
         return Ok(None);
     }
     target.capacity_requested_ms = slots.state(&format!("capacity-{owner}"))?;
@@ -304,7 +316,9 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
     let cached = || -> Result<Inventory> {
         Ok(slots
             .state::<Inventory>("aws-inventory.json")?
-            .filter(|inventory| inventory.config.as_ref() == Some(config))
+            .filter(|inventory| {
+                inventory.config.as_ref() == Some(config) && inventory.has_fleet_membership
+            })
             .unwrap_or_default())
     };
     let inventory = cached()?;
@@ -330,6 +344,9 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             .await?;
     }
     let view = inspect(config, aws).await?;
+    for (fleet, group) in &view.fleets {
+        slots.observe_fleet_members(&fleet.group, &group.members)?;
+    }
     let requests = slots.pending()?;
     let capacities = view
         .fleets
@@ -345,7 +362,13 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
             let mut draining_slots = 0;
             for member in group.members.iter().filter(|member| member.in_service) {
                 let worker = fleet_worker(fleet, &member.id);
-                if slots.worker_flags(&worker.name)?.0 {
+                let membership = FleetMembership {
+                    group: fleet.group.clone(),
+                    launch_template: member.launch_template.clone(),
+                };
+                if slots.worker_flags(&worker.name)?.0
+                    || !slots.fleet_runtime_ready(&worker.name, Some(&membership))?
+                {
                     draining_slots += u32::from(fleet.slots_per_instance.get());
                 } else {
                     ready += 1;
@@ -402,6 +425,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
                     slot_resources: instance.slot_resources,
                     capacity_requested_ms: None,
                     fallback_after_seconds: None,
+                    fleet: None,
                 },
                 slots,
                 &instance.name,
@@ -449,6 +473,10 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
                     slot_resources: fleet.slot_resources,
                     capacity_requested_ms: None,
                     fallback_after_seconds: fleet.fallback_after_seconds,
+                    fleet: Some(FleetMembership {
+                        group: fleet.group.clone(),
+                        launch_template: member.launch_template.clone(),
+                    }),
                 },
                 slots,
                 &fleet.name,
@@ -458,6 +486,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
 
     let inventory = Inventory {
         config: Some(config.clone()),
+        has_fleet_membership: true,
         refreshed_ms: now_ms(),
         candidates,
     };
