@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::HashSet;
 
 mod maintenance;
+mod rollout;
 
 fn activity(conn: &Connection, name: &str) -> Result<()> {
     conn.execute(
@@ -55,7 +56,17 @@ impl Database {
     pub(crate) fn release_slot(&self, name: &str, slot: u16) -> Result<()> {
         self.transaction(|tx| {
             tx.execute(
+                "INSERT INTO worker_runtime_normal_release(worker,slot) SELECT ?1,?2 WHERE EXISTS (
+                    SELECT 1 FROM worker_runtime_rollout WHERE worker=?1 AND observed_runtime_sha256 IS NULL
+                )",
+                params![name, slot],
+            )?;
+            tx.execute(
                 "DELETE FROM leases WHERE worker=?1 AND slot=?2",
+                params![name, slot],
+            )?;
+            tx.execute(
+                "DELETE FROM worker_runtime_normal_release WHERE worker=?1 AND slot=?2",
                 params![name, slot],
             )?;
             activity(tx, name)

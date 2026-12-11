@@ -16,7 +16,8 @@ pub(crate) use protocol::StoredSubmission;
 pub use protocol::{
     ControllerCapacity, ControllerConfig, ControllerMaintenance, JobAttemptTimings, JobEvent,
     JobTimings, JobView, StorageFormat, StorageJob, StorageOutput, StorageResult, StorageSource,
-    StorageSubmission, Submission, WorkerMaintenance,
+    StorageSubmission, Submission, WorkerDrainVerification, WorkerMaintenance, WorkerRuntimeObservation,
+    WorkerRuntimeOutcome, WorkerRuntimePlan, WorkerRuntimeRollout,
 };
 #[cfg(feature = "engine")]
 pub use server::{

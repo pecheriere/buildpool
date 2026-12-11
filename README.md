@@ -83,6 +83,21 @@ wait until the worker is safe to stop. Verify its installed version, engine,
 isolation, and slot readiness before calling `worker-resume WORKER GENERATION`.
 The provider's independent drain flags survive a rollout resume.
 
+An automated worker rollout uses the maintenance-authenticated
+`/v1/maintenance/workers/{worker}/{generation}/runtime` endpoint. Start
+with a `PUT` containing `previous_runtime_sha256` and `expected_runtime_sha256`.
+Poll with `GET` until `maintenance.safe_to_stop` is true, then apply and
+independently verify the exact runtime on that worker. A `POST` containing
+`outcome` (`activate` or `rollback`) and `observed_runtime_sha256` reopens
+lease admission only for that generation and its matching digest.
+
+When a controller crash abandons leases, `requires_drain_verification`
+keeps the worker fenced. Independently confirm that the earlier remote
+executions and exports have stopped, then submit that check's `evidence_id`
+and the observed predecessor's `observed_runtime_sha256` to the runtime
+endpoint's `/drain` subroute. A runtime hash alone is insufficient. A
+downgraded controller can conservatively leave this verification pending.
+
 For a planned replacement, write the drained status's `generation` and
 `paused_since_ms` plus the original SQLite file's `database_device` and
 `database_inode` as a JSON object at the location configured by

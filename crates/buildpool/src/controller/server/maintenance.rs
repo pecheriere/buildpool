@@ -16,6 +16,8 @@ use axum::{
 use std::num::NonZeroU32;
 use subtle::ConstantTimeEq;
 
+mod worker_runtime;
+
 pub(super) fn validate_token(api_token: &str, token: Option<&str>) -> Result<()> {
     if let Some(token) = token {
         ensure!(
@@ -39,6 +41,7 @@ pub(super) fn router(state: App) -> Router<App> {
             "/v1/maintenance/workers/{worker}/{generation}",
             put(pause_worker).delete(resume_worker),
         )
+        .merge(worker_runtime::router())
         .route_layer(middleware::from_fn_with_state(state, authorize))
 }
 
