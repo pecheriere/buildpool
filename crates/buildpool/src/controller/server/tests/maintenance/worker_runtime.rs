@@ -46,7 +46,9 @@ async fn runtime_rollout_admission_requires_maintenance_authority_and_exact_dige
     );
     for candidate in ["sha256:unverified", PREVIOUS] {
         assert_eq!(
-            request(&state, Method::PUT, ROLLOUT, &plan(candidate)).await.0,
+            request(&state, Method::PUT, ROLLOUT, &plan(candidate))
+                .await
+                .0,
             StatusCode::BAD_REQUEST
         );
     }
@@ -115,7 +117,10 @@ async fn pinned_worker_drain_survives_restart_and_requires_exact_readiness_bp_dw
     assert_eq!(first.0, StatusCode::OK);
     assert_eq!(first, retry);
     let activated: WorkerRuntimeRollout = serde_json::from_str(&first.1).unwrap();
-    assert_eq!(activated.observed_runtime_sha256.as_deref(), Some(CANDIDATE));
+    assert_eq!(
+        activated.observed_runtime_sha256.as_deref(),
+        Some(CANDIDATE)
+    );
     assert!(activated.maintenance.paused_since_ms.is_none());
     assert!(state.database.lease(WORKER, 2, &[]).unwrap().is_some());
 }
@@ -125,7 +130,9 @@ async fn a_worker_can_reopen_on_the_pinned_previous_runtime_bp_dwb_3() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
     assert_eq!(
-        request(&state, Method::PUT, ROLLOUT, &plan(CANDIDATE)).await.0,
+        request(&state, Method::PUT, ROLLOUT, &plan(CANDIDATE))
+            .await
+            .0,
         StatusCode::OK
     );
     let rollback = observation(WorkerRuntimeOutcome::Rollback, PREVIOUS);
@@ -176,7 +183,9 @@ async fn an_old_controller_cannot_clear_a_pending_runtime_fence_bp_dwb_3() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
     assert_eq!(
-        request(&state, Method::PUT, ROLLOUT, &plan(CANDIDATE)).await.0,
+        request(&state, Method::PUT, ROLLOUT, &plan(CANDIDATE))
+            .await
+            .0,
         StatusCode::OK
     );
     let old = rusqlite::Connection::open(dir.path().join("controller.sqlite")).unwrap();
@@ -208,7 +217,9 @@ async fn a_crash_with_active_worker_leases_requires_external_drain_proof_bp_dwb_
         let state = test_state(dir.path());
         assert!(state.database.lease(WORKER, 1, &[]).unwrap().is_some());
         assert_eq!(
-            request(&state, Method::PUT, ROLLOUT, &plan(CANDIDATE)).await.0,
+            request(&state, Method::PUT, ROLLOUT, &plan(CANDIDATE))
+                .await
+                .0,
             StatusCode::OK
         );
         drop(state);
@@ -233,7 +244,8 @@ async fn a_crash_with_active_worker_leases_requires_external_drain_proof_bp_dwb_
             "observed_runtime_sha256": PREVIOUS,
             "evidence_id": "worker-drain-audit"
         });
-        let (code, body) = request(&state, Method::POST, &endpoint, &verification.to_string()).await;
+        let (code, body) =
+            request(&state, Method::POST, &endpoint, &verification.to_string()).await;
         assert_eq!(code, StatusCode::OK);
         let after_proof: WorkerRuntimeRollout = serde_json::from_str(&body).unwrap();
         assert!(after_proof.maintenance.safe_to_stop);

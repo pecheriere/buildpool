@@ -1,7 +1,8 @@
 use super::{
     ControllerCapacity, ControllerConfig, ControllerMaintenance, JobTimings, JobView,
     StorageSubmission, Submission, WorkerDrainVerification, WorkerMaintenance,
-    WorkerRuntimeObservation, WorkerRuntimePlan, WorkerRuntimeRollout, protocol::valid_submission_key,
+    WorkerRuntimeObservation, WorkerRuntimePlan, WorkerRuntimeRollout,
+    protocol::valid_submission_key,
 };
 use crate::{Attempt, JobResult, Stats, config::valid_name};
 use anyhow::{Context, Result, ensure};
@@ -330,7 +331,8 @@ impl Client {
         observation: &WorkerRuntimeObservation,
     ) -> Result<WorkerRuntimeRollout> {
         let endpoint = worker_runtime_endpoint(worker, generation)?;
-        self.request(Method::POST, &endpoint, Some(observation)).await
+        self.request(Method::POST, &endpoint, Some(observation))
+            .await
     }
 
     /// Record independent evidence that no abandoned work remains on the worker.
@@ -341,7 +343,8 @@ impl Client {
         verification: &WorkerDrainVerification,
     ) -> Result<WorkerRuntimeRollout> {
         let endpoint = worker_runtime_endpoint(worker, generation)? + "/drain";
-        self.request(Method::POST, &endpoint, Some(verification)).await
+        self.request(Method::POST, &endpoint, Some(verification))
+            .await
     }
 
     async fn worker_maintenance_request(

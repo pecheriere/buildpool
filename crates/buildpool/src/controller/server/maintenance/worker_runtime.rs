@@ -39,7 +39,12 @@ async fn status(
         .database
         .worker_runtime_rollout(&worker, generation)?
         .map(Json)
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "worker runtime rollout not found".into()))
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                "worker runtime rollout not found".into(),
+            )
+        })
 }
 
 async fn begin(
@@ -120,5 +125,8 @@ fn validate_digest(digest: &str) -> ApiResult<()> {
 }
 
 fn conflict() -> ApiError {
-    ApiError(StatusCode::CONFLICT, "worker runtime rollout conflict".into())
+    ApiError(
+        StatusCode::CONFLICT,
+        "worker runtime rollout conflict".into(),
+    )
 }

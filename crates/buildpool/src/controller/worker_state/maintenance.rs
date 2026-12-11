@@ -13,10 +13,14 @@ pub(super) fn status(conn: &Connection, worker: &str) -> Result<WorkerMaintenanc
         )
         .optional()?
         .unwrap_or_default();
-    let (leases, lifecycle_busy, provider_draining, provider_retiring, requires_verification):
-        (i64, bool, bool, bool, bool) =
-        conn.query_row(
-            "SELECT
+    let (leases, lifecycle_busy, provider_draining, provider_retiring, requires_verification): (
+        i64,
+        bool,
+        bool,
+        bool,
+        bool,
+    ) = conn.query_row(
+        "SELECT
                 (SELECT count(*) FROM leases WHERE worker=?1),
                 EXISTS(SELECT 1 FROM gates WHERE name=?1),
                 EXISTS(SELECT 1 FROM workers WHERE name=?1 AND draining),
@@ -25,9 +29,17 @@ pub(super) fn status(conn: &Connection, worker: &str) -> Result<WorkerMaintenanc
                        JOIN worker_maintenance AS maintenance USING(worker,generation)
                        WHERE maintenance.worker=?1 AND maintenance.paused_ms IS NOT NULL
                          AND runtime.requires_drain_verification)",
-            [worker],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )?;
+        [worker],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
     Ok(WorkerMaintenance {
         worker: worker.into(),
         generation,
