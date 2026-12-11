@@ -8,6 +8,7 @@ use reqwest::Method;
 use std::{num::NonZeroU32, os::unix::fs::MetadataExt};
 
 mod worker;
+mod worker_runtime;
 
 #[test]
 fn replacement_requires_the_exact_drained_database_before_recovery_bp_dwb_2() {

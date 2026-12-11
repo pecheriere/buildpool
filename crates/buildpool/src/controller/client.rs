@@ -1,6 +1,8 @@
 use super::{
     ControllerCapacity, ControllerConfig, ControllerMaintenance, JobTimings, JobView,
-    StorageSubmission, Submission, WorkerMaintenance, protocol::valid_submission_key,
+    StorageSubmission, Submission, WorkerDrainVerification, WorkerMaintenance,
+    WorkerRuntimeObservation, WorkerRuntimePlan, WorkerRuntimeRollout,
+    protocol::valid_submission_key,
 };
 use crate::{Attempt, JobResult, Stats, config::valid_name};
 use anyhow::{Context, Result, ensure};
@@ -300,6 +302,51 @@ impl Client {
             .await
     }
 
+    /// Read the runtime pin and drain state of this worker generation.
+    pub async fn worker_runtime_rollout(
+        &self,
+        worker: &str,
+        generation: NonZeroU32,
+    ) -> Result<WorkerRuntimeRollout> {
+        let endpoint = worker_runtime_endpoint(worker, generation)?;
+        self.request(Method::GET, &endpoint, None::<&()>).await
+    }
+
+    /// Begin a worker drain pinned to the exact old and new runtime identities.
+    pub async fn begin_worker_runtime_rollout(
+        &self,
+        worker: &str,
+        generation: NonZeroU32,
+        plan: &WorkerRuntimePlan,
+    ) -> Result<WorkerRuntimeRollout> {
+        let endpoint = worker_runtime_endpoint(worker, generation)?;
+        self.request(Method::PUT, &endpoint, Some(plan)).await
+    }
+
+    /// Reopen worker admission using the result of the operator's live readiness probe.
+    pub async fn finish_worker_runtime_rollout(
+        &self,
+        worker: &str,
+        generation: NonZeroU32,
+        observation: &WorkerRuntimeObservation,
+    ) -> Result<WorkerRuntimeRollout> {
+        let endpoint = worker_runtime_endpoint(worker, generation)?;
+        self.request(Method::POST, &endpoint, Some(observation))
+            .await
+    }
+
+    /// Record independent evidence that no abandoned work remains on the worker.
+    pub async fn verify_worker_runtime_drain(
+        &self,
+        worker: &str,
+        generation: NonZeroU32,
+        verification: &WorkerDrainVerification,
+    ) -> Result<WorkerRuntimeRollout> {
+        let endpoint = worker_runtime_endpoint(worker, generation)? + "/drain";
+        self.request(Method::POST, &endpoint, Some(verification))
+            .await
+    }
+
     async fn worker_maintenance_request(
         &self,
         method: Method,
@@ -313,6 +360,13 @@ impl Client {
         };
         self.request(method, &endpoint, None::<&()>).await
     }
+}
+
+fn worker_runtime_endpoint(worker: &str, generation: NonZeroU32) -> Result<String> {
+    ensure!(valid_name(worker), "invalid worker name");
+    Ok(format!(
+        "/v1/maintenance/workers/{worker}/{generation}/runtime"
+    ))
 }
 
 #[cfg(test)]

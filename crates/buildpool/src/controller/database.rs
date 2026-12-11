@@ -140,6 +140,55 @@ CREATE TABLE IF NOT EXISTS worker_maintenance (
     generation INTEGER NOT NULL CHECK (generation > 0),
     paused_ms INTEGER
 );
+CREATE TABLE IF NOT EXISTS worker_runtime_rollout (
+    worker TEXT PRIMARY KEY REFERENCES worker_maintenance(worker),
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    previous_runtime_sha256 TEXT NOT NULL,
+    expected_runtime_sha256 TEXT NOT NULL,
+    observed_runtime_sha256 TEXT,
+    requires_drain_verification INTEGER NOT NULL DEFAULT 0 CHECK (requires_drain_verification IN (0,1)),
+    drain_verification_id TEXT
+);
+CREATE TABLE IF NOT EXISTS worker_runtime_normal_release (
+    worker TEXT NOT NULL,
+    slot INTEGER NOT NULL,
+    PRIMARY KEY(worker, slot)
+);
+CREATE TRIGGER IF NOT EXISTS detect_unconfirmed_worker_lease_release
+AFTER DELETE ON leases
+WHEN NOT EXISTS (
+    SELECT 1 FROM worker_runtime_normal_release WHERE worker=OLD.worker AND slot=OLD.slot
+)
+BEGIN
+    UPDATE worker_runtime_rollout SET requires_drain_verification=1,drain_verification_id=NULL
+    WHERE worker=OLD.worker AND observed_runtime_sha256 IS NULL AND EXISTS (
+        SELECT 1 FROM worker_maintenance AS maintenance
+        WHERE maintenance.worker=OLD.worker AND maintenance.generation=worker_runtime_rollout.generation
+          AND maintenance.paused_ms IS NOT NULL
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS guard_worker_runtime_pause
+BEFORE UPDATE OF worker,generation,paused_ms ON worker_maintenance
+WHEN OLD.paused_ms IS NOT NULL
+    AND (OLD.worker IS NOT NEW.worker OR OLD.generation IS NOT NEW.generation
+         OR OLD.paused_ms IS NOT NEW.paused_ms)
+    AND EXISTS (
+        SELECT 1 FROM worker_runtime_rollout WHERE worker=OLD.worker AND generation=OLD.generation
+            AND observed_runtime_sha256 IS NULL
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'worker runtime still needs a readiness observation');
+END;
+CREATE TRIGGER IF NOT EXISTS guard_worker_runtime_pause_removal
+BEFORE DELETE ON worker_maintenance
+WHEN OLD.paused_ms IS NOT NULL
+    AND EXISTS (
+        SELECT 1 FROM worker_runtime_rollout WHERE worker=OLD.worker AND generation=OLD.generation
+            AND observed_runtime_sha256 IS NULL
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'worker runtime still needs a readiness observation');
+END;
 CREATE TABLE IF NOT EXISTS job_submissions (
     key TEXT PRIMARY KEY,
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
@@ -329,6 +378,16 @@ impl Database {
         }
         // A restarted controller will only dispatch queued commands. The
         // status of executions abandoned by a prior process is uncertain.
+        tx.execute(
+            "UPDATE worker_runtime_rollout SET requires_drain_verification=1,drain_verification_id=NULL
+             WHERE observed_runtime_sha256 IS NULL AND EXISTS (
+                 SELECT 1 FROM worker_maintenance AS maintenance JOIN leases USING(worker)
+                 WHERE maintenance.worker=worker_runtime_rollout.worker
+                   AND maintenance.generation=worker_runtime_rollout.generation
+                   AND maintenance.paused_ms IS NOT NULL
+             )",
+            [],
+        )?;
         tx.execute_batch("DELETE FROM leases; DELETE FROM gates;")?;
         tx.commit()?;
         Ok(Self(Arc::new(Inner {

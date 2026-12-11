@@ -242,3 +242,45 @@ pub struct WorkerMaintenance {
     pub provider_retiring: bool,
     pub safe_to_stop: bool,
 }
+
+/// The exact old and new runtime identities allowed by a worker rollout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerRuntimePlan {
+    pub previous_runtime_sha256: String,
+    pub expected_runtime_sha256: String,
+}
+
+/// How the maintenance operator resolved a worker rollout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerRuntimeOutcome {
+    Activate,
+    Rollback,
+}
+
+/// The worker identity observed by an independently verified host readiness probe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerRuntimeObservation {
+    pub outcome: WorkerRuntimeOutcome,
+    pub observed_runtime_sha256: String,
+}
+
+/// An independent check that no task from a crashed controller is still running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerDrainVerification {
+    pub observed_runtime_sha256: String,
+    pub evidence_id: String,
+}
+
+/// Durable status of a worker's runtime-bound maintenance generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRuntimeRollout {
+    pub maintenance: WorkerMaintenance,
+    pub plan: WorkerRuntimePlan,
+    pub observed_runtime_sha256: Option<String>,
+    pub requires_drain_verification: bool,
+    pub drain_verification_id: Option<String>,
+}
