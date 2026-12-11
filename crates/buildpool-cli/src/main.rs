@@ -16,6 +16,8 @@ use std::{
     time::Duration,
 };
 
+mod upgrade;
+
 #[derive(Parser)]
 #[command(about = "Run commands on the first available compatible worker")]
 struct Cli {
@@ -72,6 +74,8 @@ enum Action {
         #[command(subcommand)]
         action: MaintenanceAction,
     },
+    /// Discover, approve, and track a verified Buildpool upgrade.
+    Upgrade(upgrade::Options),
     /// List configured worker capacity.
     Workers,
     /// Maintain configured AWS capacity and release idle workers.
@@ -434,6 +438,10 @@ async fn run(cli: Cli) -> Result<u8> {
                     print_json(&client.resume_worker(&worker, generation).await?)?
                 }
             }
+            Ok(0)
+        }
+        Action::Upgrade(options) => {
+            upgrade::run(options).await?;
             Ok(0)
         }
         Action::Workers => {
