@@ -21,6 +21,8 @@ mod history;
 mod isolation;
 mod job;
 #[cfg(feature = "engine")]
+mod observer_telemetry;
+#[cfg(feature = "engine")]
 mod queue;
 #[cfg(feature = "engine")]
 mod slots;

@@ -57,6 +57,10 @@ struct EventDetail {
 }
 
 impl Aws {
+    pub(crate) fn ec2(&self) -> &aws_sdk_ec2::Client {
+        &self.ec2
+    }
+
     pub(crate) async fn connect(config: &AwsConfig) -> Self {
         let mut loader = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new(config.region.clone()))

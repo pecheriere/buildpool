@@ -45,6 +45,14 @@ The server reads source and Docker contexts from its own filesystem and writes e
 
 The HTTP API supports submission and listing at `/v1/jobs`, inspection and cancellation at `/v1/jobs/{id}`, and the job's `/result`, `/attempts`, `/timings`, and `/events` subroutes. The server-sent event stream can resume from `Last-Event-ID`. It carries job and attempt events. Command stdout and stderr are available when the result is ready.
 
+### Read-only control console
+
+Run the [Buildpool control console](control-ui/README.md) on the Mac to view
+multiple controllers, including their queues, jobs, worker state, utilization
+and estimated AWS compute costs. The console binds to loopback and supports
+private access through Tailscale Serve. Enable `BUILDPOOL_OBSERVER_TOKEN` on
+each controller to give the console access to the read-only observer endpoints.
+
 ### Planned controller restarts
 
 Set a separate `BUILDPOOL_MAINTENANCE_TOKEN` on the controller and in the

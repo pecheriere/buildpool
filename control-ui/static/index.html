@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Buildpool console</title>
+  <link rel="stylesheet" href="/static/console.css">
+  <script type="module" src="/static/console.js"></script>
+</head>
+<body>
+  <a class="skip" href="#workspace">Skip to content</a>
+  <header class="masthead">
+    <div class="shell masthead-inner">
+      <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Buildpool <small>by Caldrin</small></span></a>
+      <nav class="nav" aria-label="Views">
+        <a href="#overview" data-page="overview" aria-current="page">Overview</a>
+        <a href="#workers" data-page="workers">Workers</a>
+        <a href="#jobs" data-page="jobs">Jobs</a>
+      </nav>
+      <div class="refresh-tools">
+        <span id="refresh-state" class="refresh-state">Connecting</span>
+        <button class="refresh" type="button" id="refresh" aria-label="Refresh data" title="Refresh data"><span aria-hidden="true">↻</span></button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell workspace" id="workspace" tabindex="-1">
+    <div class="titlebar">
+      <div class="titlebar-copy">
+        <h1 id="page-title" tabindex="-1">Fleet overview</h1>
+        <p class="subtitle" id="date-label"></p>
+      </div>
+      <div class="scope"><label for="controller-scope">Controller</label><select id="controller-scope"><option value="">All controllers</option></select></div>
+    </div>
+    <p id="coverage" class="coverage" hidden></p>
+
+    <section data-view="overview" aria-labelledby="page-title">
+      <div class="overview-grid">
+        <section class="panel fleet-panel" aria-labelledby="fleet-heading">
+          <div class="panel-head"><h2 id="fleet-heading">Worker capacity</h2><a class="panel-link" href="#workers">Workers <span aria-hidden="true">→</span></a></div>
+          <div class="fleet-summary">
+            <div><p class="display-number" id="up-workers">—</p><p class="key-label" id="worker-state-caption">Workers up</p></div>
+            <div><p class="display-number" id="leased-slots">—</p><p class="key-label" id="slot-caption">Leased slots</p></div>
+            <div><p class="display-number" id="queued-jobs">—</p><p class="key-label" id="queue-caption">Queued jobs</p></div>
+          </div>
+          <div class="lease-list" id="fleet-by-controller"></div>
+          <p class="fleet-note" id="fleet-availability-note" hidden>Lease-free workers have no assigned jobs. Engine readiness may be unknown.</p>
+        </section>
+        <section class="panel spend-panel" aria-labelledby="spend-heading">
+          <div class="panel-head"><h2 id="spend-heading">EC2 compute</h2><span class="small-label">Estimated · USD</span></div>
+          <div class="spend-hero"><span class="display-number" id="rate">—</span><span class="key-label" id="spend-rate-caption">per hour now</span></div>
+          <div class="spend-stats">
+            <div><p class="small-number" id="day-cost">—</p><p class="key-label" id="day-cost-caption">Today so far</p></div>
+            <div><p class="small-number" id="projected-cost">—</p><p class="key-label" id="projected-cost-caption">By midnight</p></div>
+          </div>
+          <p class="panel-note" id="spend-note">Waiting for a price observation.</p>
+        </section>
+        <section class="panel job-panel" aria-labelledby="throughput-heading">
+          <div class="panel-head"><h2 id="throughput-heading">Job activity</h2><a class="panel-link" href="#jobs">Jobs <span aria-hidden="true">→</span></a></div>
+          <div class="job-summary" id="overview-job-summary"></div>
+          <figure class="job-figure" aria-label="Completed jobs by hour">
+            <canvas id="overview-chart" class="job-chart" aria-hidden="true"></canvas>
+            <p id="overview-chart-empty" class="empty" hidden></p>
+          </figure>
+          <div class="job-legend" aria-label="Chart legend"><span class="legend-key success">Succeeded</span><span class="legend-key failed">Failed or interrupted</span><span class="legend-key cancelled">Canceled</span></div>
+        </section>
+        <section class="panel controller-panel" aria-labelledby="controllers-heading">
+          <div class="panel-head"><h2 id="controllers-heading">Controllers</h2><span class="small-label" id="controller-coverage"></span></div>
+          <ul class="controller-list" id="controller-list"></ul>
+        </section>
+      </div>
+    </section>
+
+    <section data-view="workers" aria-labelledby="page-title" hidden>
+      <div class="workers-grid">
+        <section class="panel" aria-labelledby="worker-inventory-heading">
+          <div class="panel-head"><h2 id="worker-inventory-heading">Worker inventory</h2><span class="small-label" id="worker-count"></span></div>
+          <div class="worker-directory" id="worker-directory"></div>
+        </section>
+        <section class="panel worker-detail" aria-labelledby="worker-detail-heading">
+          <div class="panel-head"><h2 id="worker-detail-heading">Worker details</h2><span id="worker-provider" class="small-label"></span></div>
+          <div id="worker-detail"></div>
+        </section>
+      </div>
+    </section>
+
+    <section data-view="jobs" aria-labelledby="page-title" hidden>
+      <section class="panel job-panel" aria-labelledby="jobs-today-heading">
+        <div class="panel-head"><h2 id="jobs-today-heading">Jobs today</h2><span class="small-label">Final outcomes</span></div>
+        <div class="job-summary" id="jobs-summary"></div>
+        <figure class="job-figure" aria-label="Completed jobs by hour">
+          <canvas id="jobs-chart" class="job-chart expanded-chart" aria-hidden="true"></canvas>
+          <p id="jobs-chart-empty" class="empty" hidden></p>
+        </figure>
+        <div class="job-legend" aria-label="Chart legend"><span class="legend-key success">Succeeded</span><span class="legend-key failed">Failed or interrupted</span><span class="legend-key cancelled">Canceled</span></div>
+        <details class="chart-data"><summary>Hourly counts</summary><div id="hourly-counts"></div></details>
+      </section>
+      <section class="panel recent-panel" aria-labelledby="recent-jobs-heading">
+        <div class="panel-head"><h2 id="recent-jobs-heading">Recent jobs</h2><span class="small-label" id="recent-job-coverage"></span></div>
+        <div id="recent-jobs"></div>
+      </section>
+    </section>
+    <p class="announcer" id="status-announcement" role="status"></p>
+  </main>
+</body>
+</html>
