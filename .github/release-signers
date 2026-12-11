@@ -1,2 +1,3 @@
 # Buildpool signing keys for annotated release tags.
 pecheriere@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN5zA+J2lBK+qWdhVBz+3WiucLhgDfWn3Yw0JHZyIhBJ
+pecheriere@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJr/sN04ngpdpzslb+QsjQSczDT1UynQ4vZeW6nnC0+7
