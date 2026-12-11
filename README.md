@@ -79,11 +79,38 @@ only for those steps.
 
 ## AWS lifecycle
 
-`[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport. Bootstrap each worker with `ops/worker/bootstrap.sh`, as EC2 user data. Reapply it only when the worker is idle and out of the controller config, because replacing the engine kills running jobs. A fleet's instances are replaced through the launch template, never reapplied in place. Dagger listens on `127.0.0.1:1234` for SSM and `127.0.0.1:1235` for Tailscale.
+`[aws]` uses the official Rust SDK for EC2, Auto Scaling, and optional SQS events. Set `profile` to an existing AWS profile, including one bootstrapped with `aws login --profile NAME`, or use an IAM role when running on AWS. The default SSM transport needs AWS CLI v2 and the Session Manager plugin. Each worker needs a private Dagger endpoint and a working SSM agent for that transport. Supply `ops/worker/bootstrap.sh` as gzip-compressed cloud-init user data to fit the EC2 size limit. Reapply it only when the worker is idle and out of the controller config, because replacing the engine kills running jobs. A fleet's instances are replaced through the launch template, never reapplied in place. A shared engine listens on `127.0.0.1:1234` for SSM and `127.0.0.1:1235` for Tailscale.
 
 For direct Tailscale transport, set `tailscale_dns_suffix` to your MagicDNS domain and export `BUILDPOOL_TAILSCALE_DNS_SUFFIX` and `BUILDPOOL_TAILSCALE_CLIENT_ID` in the EC2 user data before the bootstrap runs. The client ID is the public identifier of a Tailscale OpenID Connect trust credential for the EC2 instance role. Enable AWS outbound web identity federation, scope the trust credential to that role and Auth Keys write for `tag:buildpool-worker`, and restrict the role's `sts:GetWebIdentityToken` to the audience `api.tailscale.com/<client-id>` and a duration of at most 300 seconds. Use IMDSv2 with a response hop limit of one. Launch each instance with its own Tailscale state.
 
 The bootstrap derives `buildpool-<instance-id>` from IMDSv2, enrolls through the instance role, and forwards tailnet TCP 1234 to the loopback Dagger port once the firewall and listener are ready. It checks the assigned name, tag, and forwarding configuration. Host TCP 1234 stays unused so stopping the endpoint service blocks new connections to Dagger. The worker keeps its identity on disk across stops and starts and can enroll again on boot if it needs login. If MagicDNS adds a suffix, free the expected name by removing or renaming the retired node, then rename the new node before retrying the endpoint service. Restrict the grant on `tag:buildpool-worker` to TCP 1234 from the controller. A tailnet peer with access to the Dagger engine has root-equivalent access on the worker. Omit both settings when provisioning a fresh SSM worker.
+
+### CPU and memory per EC2 slot
+
+Set `slot_resources = { cpus = 4, memory_mib = 7168 }` on a Linux AWS instance
+or fleet to give each leased slot a dedicated Dagger engine. Set
+`BUILDPOOL_SLOT_COUNT`, `BUILDPOOL_SLOT_CPUS` and `BUILDPOOL_SLOT_MEMORY_MIB` in the
+worker bootstrap environment to the same values as the controller profile.
+`BUILDPOOL_SLOT_COUNT` corresponds to `slots` on an instance and
+`slots_per_instance` on a fleet. The worker refuses configurations that exceed
+its CPU or memory capacity after reserving host resources. The defaults reserve
+one CPU and 1024 MiB, adjustable with `BUILDPOOL_HOST_RESERVE_CPUS` and
+`BUILDPOOL_HOST_RESERVE_MEMORY_MIB`.
+
+Linux cgroups enforce the slot's CPU affinity, CPU quota, and memory limit for
+the engine and its descendants. The limit includes engine overhead. Additional
+slots get persistent Dagger volumes of their own, while slot one retains the
+existing volume. Source reuse and worktree-specific writable caches work within
+each engine. Foreman and CI use the same command submission interface.
+
+Slots use consecutive ports starting at the configured worker `port` (1234 by
+default). Set `BUILDPOOL_SLOT_PORT` when using a different base. SSM forwards
+directly to those loopback ports. Tailscale Serve forwards the same consecutive
+tailnet ports to a separate loopback range 64 ports higher. Limit the tailnet
+grant to the controller and the configured range. Update the grant when moving
+ports. Reapplying the bootstrap requires the new loopback range to be outside
+the worker's previous public range. Existing workers that omit `slot_resources`
+continue to use their shared engine.
 
 ```sh
 buildpool --config buildpool.toml manage
@@ -97,6 +124,10 @@ buildpool --config buildpool.toml stats
 For a small Spot pilot, create a dedicated Auto Scaling group (ASG) with instance-count capacity, minimum and initial desired capacity of zero, and a maximum of two instances. Use a Spot-only purchase policy, the `price-capacity-optimized` allocation strategy, Capacity Rebalancing, and multiple eligible instance types and Availability Zones. Each type must support the platform and slot count you advertise. Use the worker bootstrap in the launch template and leave scaling policies disabled so Buildpool controls desired capacity. In `buildpool.example.toml`, the example Spot fleet has two slots per instance and scales to two instances. The optional On-Demand fallback fleet can add one instance.
 
 `--spot-retries N` opts a restartable command into Spot, including when `N` is zero. With a compatible Spot fleet configured, Buildpool tries ready Spot slots first. An AWS job waits for Spot up to its `--wait-seconds` deadline unless an On-Demand fleet sets `fallback_after_seconds` and that much time has elapsed since submission. That fleet can then serve the job or scale out within its limit. Standalone and static AWS workers do not participate in timed fallback. A compatible Mac worker remains eligible when the job permits it. Without a compatible Spot fleet, an opted-in job can use ordinary compatible workers. Jobs without Spot opt-in continue to use ordinary workers and never claim Spot.
+
+Set `aws.spot_queue_seconds` to have Buildpool set the queue budget for Spot-eligible jobs. It overrides the submitted queue budget and leaves the command timeout independent. Set the queue budget above `fallback_after_seconds` to allow time to start fallback capacity.
+
+For storage jobs that opt into Spot, each attempt uploads to an immutable key with a job and attempt suffix. The terminal result reports the winning object as `storage_output_key`. Consumers should fetch that key after success. Storage jobs without Spot opt-in retain the requested output key.
 
 For notice delivery, target a dedicated standard SQS queue with a regional EventBridge rule using the following event pattern. Send the full event so Buildpool can read `detail.instance-id`.
 
@@ -136,13 +167,40 @@ A named writable cache is keyed by the canonical source path and Linux platform.
 
 Set `source_scoped_caches = ["target"]` at the top level of the pool configuration to give the cache named `target` a separate volume for each imported source tree and mount path. This prevents timestamp-based build tools such as Cargo from reusing artifacts for different input bytes when Dagger serves a restored tree with older file timestamps. An exact return to a previous tree can reuse its own artifacts if the worker still has them. Each distinct tree can create another volume on the worker. Keep content-keyed caches such as `sccache` and package downloads shared across edits by leaving their names out of the list. `--fresh` controls command replay and still lets the command use its mounted caches.
 
-A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes. Source uploads from other submitting machines are follow-on work.
+A job exit code is forwarded. Buildpool uses exit code 125 for its own failures and 130 for interruption. The job timeout includes source import and file export. Outputs are returned when the command finishes.
 
 ## CI integration
 
 Submit a checkout using the CLI or the Rust controller client. Start the controller on a machine that can read the checkout. Define the job's toolchain in a Dockerfile and cache dependencies in worktree-scoped writable volumes. See [Build, test, and CI integration](DESIGN.md#build-test-and-ci-integration).
 
 For Foreman installations that mount Cargo's target directory as the cache named `target`, include `source_scoped_caches = ["target"]` in the controller's active configuration. Drain the queue and let active jobs finish before restarting an existing controller with the updated binary. Then add the setting to its current config and apply it with `buildpool config apply`. Slot, check, and CI submissions can keep their existing cache names.
+
+### Private S3 source and outputs
+
+Set `[storage]` and `[egress]` in the controller configuration. The controller role needs `s3:GetObject` on the input prefix and `s3:PutObject` on the output prefix. Use a private bucket in the configured AWS region. The controller signs individual requests. A trusted helper on the selected Linux worker downloads the source and uploads the output directly over the worker's signed egress proxy. The job command has its own network policy.
+
+Submit to `POST /v1/storage-jobs` or use `Client::submit_storage`. Use the same command fields as a local submission, with these source and output fields inside `job`:
+
+```json
+{
+  "source": {
+    "key": "inputs/<run-id>.pack",
+    "revision": "<40-character Git SHA-1>",
+    "format": "git-objects",
+    "generation": "2026-week-49"
+  },
+  "output": {
+    "path": "nextest.tar.zst",
+    "key": "results/<run-id>.tar.zst"
+  }
+}
+```
+
+For `git-objects`, `scripts/stage-storage-source.py` prepares a pack of the commit and its trees at `trees.pack` and the unique raw Git blobs in `blobs/`. Upload the blobs under the configured blob prefix as `<generation>/<object-id>` and upload the tree pack under the requested input key. The producer can list the generation prefix and upload missing blobs with conditional writes. Submit after all objects are available. The controller must be allowed to assume `storage.object_cache.read_role`. Give that role read access to the blob prefix. The temporary role session and the worker's private cache are scoped to the same generation. The worker verifies downloaded blobs with Git. Attempts report source download bytes and blob hits and misses.
+
+Omit `format` and `generation` to submit a self-contained pack with the commit, trees, and blobs. Packs may be up to 100 MiB. Checked-out files may total up to 512 MiB, with at most 100,000 tree entries. The optional output may be up to 1 GiB. Use a unique output key per run. After success, read the published key from the result or the Rust client's `storage_result` method. Buildpool uses an encrypted, conditional PUT. Storage jobs have a one-hour execution limit per attempt.
+
+Give per-run inputs and outputs an expiration longer than your queue, execution, and result retrieval window. Rotate the blob generation periodically and retain its objects past the last time you submit jobs against that generation. Configure lifecycle rules for each prefix and abort incomplete multipart uploads. With bucket versioning, expire noncurrent versions as well. [S3 lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
 
 ## Rust client
 

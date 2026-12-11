@@ -26,8 +26,12 @@ mod queue;
 mod slots;
 #[cfg(feature = "engine")]
 mod source_files;
+#[cfg(feature = "engine")]
+mod storage;
 
-pub use config::{AwsConfig, AwsFleet, AwsInstance, Config, Market, Provider, Worker};
+pub use config::{
+    AwsConfig, AwsFleet, AwsInstance, Config, Market, Provider, SlotResources, Worker,
+};
 #[cfg(feature = "engine")]
 pub use engine::Pool;
 pub use history::{Attempt, Outcome, Percentiles, Stats, Timing};

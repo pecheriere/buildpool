@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::{
     collections::HashSet,
     fmt,
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroU32},
     path::{Path, PathBuf},
 };
 
@@ -61,6 +61,34 @@ pub(crate) struct FileSettings {
     pub(crate) egress: Option<EgressSettings>,
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     pub(crate) source_file_cache: bool,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) storage: Option<StorageSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StorageSettings {
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) bucket: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) region: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) profile: Option<String>,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) input_prefix: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) output_prefix: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) object_cache: Option<ObjectCacheSettings>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ObjectCacheSettings {
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) prefix: String,
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    pub(crate) read_role: String,
 }
 
 fn egress_proxy() -> String {
@@ -74,7 +102,7 @@ pub enum Market {
     OnDemand,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AwsConfig {
     #[serde(default = "aws_command")]
@@ -84,13 +112,15 @@ pub struct AwsConfig {
     /// MagicDNS domain of workers enrolled as `buildpool-<instance-id>`.
     pub tailscale_dns_suffix: Option<String>,
     pub interruption_queue: Option<String>,
+    /// Override the queue deadline of Spot-eligible submissions in seconds.
+    pub spot_queue_seconds: Option<NonZeroU16>,
     #[serde(default)]
     pub instances: Vec<AwsInstance>,
     #[serde(default)]
     pub fleets: Vec<AwsFleet>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AwsInstance {
     pub name: String,
@@ -99,10 +129,11 @@ pub struct AwsInstance {
     pub slots: NonZeroU16,
     #[serde(default = "engine_port")]
     pub port: NonZeroU16,
+    pub slot_resources: Option<SlotResources>,
     pub idle_seconds: Option<u64>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AwsFleet {
     pub name: String,
@@ -112,11 +143,36 @@ pub struct AwsFleet {
     pub slots_per_instance: NonZeroU16,
     #[serde(default = "engine_port")]
     pub port: NonZeroU16,
+    pub slot_resources: Option<SlotResources>,
     pub max_instances: NonZeroU16,
     pub idle_seconds: Option<u64>,
     #[serde(default = "scale_after")]
     pub scale_after_seconds: u64,
     pub fallback_after_seconds: Option<u64>,
+}
+
+/// The CPU affinity and memory budget of each engine on a managed worker.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SlotResources {
+    pub cpus: NonZeroU16,
+    pub memory_mib: NonZeroU32,
+}
+
+const MAX_RESOURCE_SLOTS: u16 = 64;
+
+fn validate_slot_ports(port: NonZeroU16, slots: NonZeroU16, tailscale: bool) -> Result<()> {
+    let count = slots.get();
+    ensure!(
+        count <= MAX_RESOURCE_SLOTS,
+        "resource-limited workers support at most {MAX_RESOURCE_SLOTS} slots"
+    );
+    let offset = count - 1 + if tailscale { MAX_RESOURCE_SLOTS } else { 0 };
+    ensure!(
+        port.get() >= 1024 && port.get().checked_add(offset).is_some(),
+        "the slot engine port range must fit in ports 1024 through 65535"
+    );
+    Ok(())
 }
 
 fn aws_command() -> PathBuf {
@@ -168,6 +224,11 @@ impl Config {
             .transpose()
             .context("parsing source_file_cache")?
             .unwrap_or_default();
+        let storage = table
+            .remove("storage")
+            .map(toml::Value::try_into)
+            .transpose()
+            .context("parsing Buildpool storage settings")?;
         let config: Self = toml::Value::Table(table)
             .try_into()
             .context("parsing Buildpool configuration")?;
@@ -176,6 +237,7 @@ impl Config {
             pool: config,
             egress,
             source_file_cache,
+            storage,
         })
     }
 
@@ -271,6 +333,14 @@ impl Config {
                     instance.platform.starts_with("linux/"),
                     "an AWS worker must use a Linux platform"
                 );
+                if instance.slot_resources.is_some() {
+                    validate_slot_ports(
+                        instance.port,
+                        instance.slots,
+                        aws.tailscale_dns_suffix.is_some(),
+                    )
+                    .with_context(|| format!("validating resource slots for {}", instance.name))?;
+                }
             }
             let mut groups = HashSet::new();
             for fleet in &aws.fleets {
@@ -292,8 +362,48 @@ impl Config {
                     fleet.market == Market::OnDemand || fleet.fallback_after_seconds.is_none(),
                     "fallback_after_seconds applies only to On-Demand fleets"
                 );
+                if fleet.slot_resources.is_some() {
+                    validate_slot_ports(
+                        fleet.port,
+                        fleet.slots_per_instance,
+                        aws.tailscale_dns_suffix.is_some(),
+                    )
+                    .with_context(|| format!("validating resource slots for {}", fleet.name))?;
+                }
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_resource_slots_and_their_transport_port_range() {
+        for (slots, port, cpus, memory, tailscale, accepted) in [
+            (8, 1234, 4, 7168, true, true),
+            (1, 65535, 4, 7168, false, true),
+            (1, 65535, 4, 7168, true, false),
+            (2, 65535, 4, 7168, false, false),
+            (65, 1234, 4, 7168, true, false),
+            (1, 22, 4, 7168, true, false),
+            (1, 1234, 0, 7168, true, false),
+            (1, 1234, 4, 0, true, false),
+        ] {
+            let dns = if tailscale {
+                "tailscale_dns_suffix = 'test.ts.net'"
+            } else {
+                ""
+            };
+            let config = format!(
+                "default_platform = 'linux/amd64'\n[aws]\nregion = 'us-east-2'\n{dns}\n\
+                 [[aws.instances]]\nname = 'builder'\ninstance_id = 'i-00000000000000001'\n\
+                 platform = 'linux/amd64'\nslots = {slots}\nport = {port}\n\
+                 slot_resources = {{ cpus = {cpus}, memory_mib = {memory} }}"
+            );
+            assert_eq!(Config::parse(&config).is_ok(), accepted, "{config}");
+        }
     }
 }

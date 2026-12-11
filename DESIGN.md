@@ -30,6 +30,19 @@ default-deny and the Foreman client can deploy together.
 
 Direct mode uses OS locks in one shared state directory across invocations. A job normally reserves one slot at a time as it checks readiness. If a short deadline would prevent sequential admission attempts, it checks alternate workers concurrently. The configured slot counts are admission limits. VM budgets and Linux cgroups enforce hardware and process limits.
 
+Linux EC2 profiles can dedicate one Dagger engine to each leased slot. The
+worker verifies the engine's cgroup limits before offering it. The controller
+routes the lease to that engine and checks the job's effective CPU affinity at
+admission. The engine and its child processes share one CPU and RAM allocation.
+The initial policy uses fixed CPU sets and a hard memory ceiling. CPU borrowing
+can be added at the worker by adjusting CPU bandwidth as leases change.
+
+The scheduler still accounts for the physical host as one worker, so an idle
+stop or fleet scale-in waits for all slots. Each slot has its own Dagger volume
+and stable source mirror identity. Private writable caches keep their existing
+source and worktree scope within an engine. The controller and submission API
+are shared by Foreman and CI.
+
 **[call]** In controller mode, one HTTP process persists jobs and coordinates slot leases in SQLite. It can dispatch to remote workers from a single workspace host, including a Mac. It resumes queued jobs after restart and records jobs already in progress as interrupted. Keep the controller reachable independently of any worker pool that can scale to zero.
 
 For a distributed worker protocol, have workers enforce local slot limits, renew leased jobs, and drain on shutdown. Give each lease an attempt ID so a lost worker's late completion cannot overwrite a newer attempt. On lost capacity, retry only when the caller declared the job retryable.
@@ -66,6 +79,8 @@ Show time to a ready worker within queue wait if it overlaps. Measure each durat
 ## Source bytes and cache policy
 
 **[call]** Provide an opt-in controller source mirror with one stable import path per worker. Refresh it by file content, then ask Dagger for an immutable filtered directory before releasing the mirror. This gives both Git worktrees and archive-based CI submissions the same incremental source transfer without a Git history dependency. Mutable build cache keys still use the original worktree identity.
+
+**[call]** For private S3 CI storage, transfer the source and output between S3 and the selected worker. A trusted helper checks out the requested commit and passes its immutable filtered tree to the command. A separate helper mounts the regular output file and creates the result object conditionally. Short-lived credentials belong to these helpers. A source may reference content-addressed Git blobs instead of transferring a full pack. Only the helper can write the worker's Git blob cache, and it verifies each missing object before caching it. Each storage attempt records download bytes and blob cache hits and misses.
 
 **[call]** Keep Dagger's filtered directory sync in the first version. Record elapsed time and bytes before adding a transfer service. If first-sync cost matters, use a Git base plus local changes or implement missing-blob upload using the Remote Execution API's CAS protocol. Dagger's directory sync already gives fast repeats on one worktree path. Hash-first transport can reduce the first upload for another path with identical files. [Dagger file-sync internals](https://github.com/dagger/dagger/blob/main/internal-docs/mutablecache.md#what-callers-actually-get) · [REAPI CAS](https://github.com/bazelbuild/remote-apis/blob/main/build/bazel/remote/execution/v2/remote_execution.proto)
 

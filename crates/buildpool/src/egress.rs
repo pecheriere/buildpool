@@ -155,17 +155,32 @@ impl Egress {
         attempt: u16,
         timeout: Duration,
     ) -> Result<JobEgress> {
-        let expires_at = egress_token::unix_now()
-            .context("the system clock reads before the Unix epoch")?
-            .checked_add(timeout)
-            .and_then(|expiry| expiry.checked_add(TOKEN_GRACE))
-            .context("egress credential expiry is out of range")?
-            .as_secs();
+        let expires_at = Self::expires_at(timeout)?;
         let issue = |network| self.issue_for(network, job, attempt, expires_at);
         Ok(JobEgress {
             run: issue(&networks.run)?,
             build: issue(&networks.build)?,
         })
+    }
+
+    pub(crate) fn issue_transfer(
+        &self,
+        network: &Network,
+        job: &str,
+        attempt: u16,
+        timeout: Duration,
+    ) -> Result<ProxyAccess> {
+        self.issue_for(network, job, attempt, Self::expires_at(timeout)?)?
+            .context("storage transfer requires an egress host")
+    }
+
+    fn expires_at(timeout: Duration) -> Result<u64> {
+        Ok(egress_token::unix_now()
+            .context("the system clock reads before the Unix epoch")?
+            .checked_add(timeout)
+            .and_then(|expiry| expiry.checked_add(TOKEN_GRACE))
+            .context("egress credential expiry is out of range")?
+            .as_secs())
     }
 
     fn issue_for(

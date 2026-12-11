@@ -2,6 +2,7 @@ use super::database::{Database, timestamp_ms};
 use crate::queue::now_ms;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 
 fn activity(conn: &Connection, name: &str) -> Result<()> {
     conn.execute(
@@ -26,21 +27,19 @@ impl Database {
         })
     }
 
-    pub(crate) fn lease(&self, name: &str, count: u16) -> Result<Option<u16>> {
+    pub(crate) fn lease(&self, name: &str, count: u16, excluded: &[u16]) -> Result<Option<u16>> {
         self.transaction(|tx| {
             let blocked: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM gates WHERE name=?1) OR EXISTS(SELECT 1 FROM workers WHERE name=?1 AND draining)",
                 [name], |row| row.get(0),
             )?;
             if blocked { return Ok(None); }
-            let mut stmt = tx.prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2 ORDER BY slot")?;
-            let mut free = 1;
-            for slot in stmt.query_map(params![name,count], |row| row.get::<_,u32>(0))? {
-                if slot? != free { break; }
-                free += 1;
-            }
-            if free > u32::from(count) { return Ok(None); }
-            let slot: u16 = free.try_into()?;
+            let mut stmt = tx.prepare("SELECT slot FROM leases WHERE worker=?1 AND slot<=?2")?;
+            let occupied = stmt.query_map(params![name,count], |row| row.get::<_,u16>(0))?
+                .collect::<rusqlite::Result<HashSet<_>>>()?;
+            let Some(slot) = (1..=count).find(|slot| !excluded.contains(slot) && !occupied.contains(slot)) else {
+                return Ok(None);
+            };
             tx.execute("INSERT INTO leases(worker,slot) VALUES(?1,?2)", params![name,slot])?;
             activity(tx, name)?;
             Ok(Some(slot))
