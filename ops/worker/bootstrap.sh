@@ -4,6 +4,13 @@
 # isolation on workers"). Ubuntu 24.04 only: `destroy table` needs nft 1.0.8+ and kernel 6.3+.
 set -Eeuo pipefail
 
+BUILDPOOL_RUNTIME_REAPPLY_CONTRACT='v1'
+runtime_reapply=${BUILDPOOL_RUNTIME_REAPPLY:-}
+case "$runtime_reapply" in
+  ''|"check-$BUILDPOOL_RUNTIME_REAPPLY_CONTRACT"|"$BUILDPOOL_RUNTIME_REAPPLY_CONTRACT") ;;
+  *) printf '%s\n' 'Unsupported Buildpool runtime reapply mode.' >&2; exit 2 ;;
+esac
+
 tailnet_client=${BUILDPOOL_TAILSCALE_CLIENT_ID:-}
 tailnet_suffix=${BUILDPOOL_TAILSCALE_DNS_SUFFIX:-}
 engine_port=1234
@@ -71,6 +78,8 @@ fi
 # The trap never aborts itself, so a failing cleanup step does not hide the
 # original exit status.
 egress_download=
+worker_mutation_started=
+[[ -n "$runtime_reapply" ]] || worker_mutation_started=yes
 remove_engines() {
   local containers
   local -a slot_containers
@@ -90,9 +99,11 @@ cleanup_on_failure() {
   if [ -n "$egress_download" ]; then
     rm -f -- "$egress_download"
   fi
-  if [ "$status" -ne 0 ]; then
+  if [ "$status" -ne 0 ] && [ -n "$worker_mutation_started" ]; then
     systemctl stop buildpool-egress.service
-    remove_engines || systemctl stop docker.socket docker.service
+    if ! remove_engines && [[ -z "$runtime_reapply" ]]; then
+      systemctl stop docker.socket docker.service
+    fi
   fi
   return "$status"
 }
@@ -102,9 +113,79 @@ umask 022
 
 ENGINE_IMAGE='registry.dagger.io/engine:v0.21.12@sha256:b4a1a7b7b663e0da98d7f4c675762d40d78d7e507a5756c4f1015a0e1dd6380a'
 
+runtime_reapply_prerequisites() {
+  local package index name cache network args mount cpus memory entry existing labelled value
+  local -A allowed=()
+  grep -Fxq 'ID=ubuntu' /etc/os-release || return 1
+  grep -Eq '^VERSION_ID=("24\.04"|24\.04)$' /etc/os-release || return 1
+  for package in curl docker.io nftables; do
+    [[ $(dpkg-query -W -f='${db:Status-Status}' "$package") == installed ]] || return 1
+  done
+  id buildpool-egress >/dev/null || return 1
+  systemctl is-active --quiet docker.service || return 1
+  systemctl is-active --quiet buildpool-firewall.service || return 1
+  [[ $(systemctl show --property LoadState --value buildpool-egress.service) == loaded ]] || return 1
+  cmp -s /etc/buildpool/egress.pub <(printf '%s\n' "$BUILDPOOL_EGRESS_PUBLIC_KEY") || return 1
+  docker image inspect "$ENGINE_IMAGE" >/dev/null || return 1
+  [[ -n "${BUILDPOOL_STAGED_EGRESS:-}" && -f "$BUILDPOOL_STAGED_EGRESS" && ! -L "$BUILDPOOL_STAGED_EGRESS" ]] || return 1
+  [[ $(sha256sum <"$BUILDPOOL_STAGED_EGRESS") == "$EGRESS_SHA256  -" ]] || return 1
+  if [[ -n "$tailnet_client" ]]; then
+    systemctl is-active --quiet buildpool-tailscale-worker.service || return 1
+    for entry in "CLIENT_ID=$tailnet_client" "DNS_SUFFIX=$tailnet_suffix" "SLOT_COUNT=${slot_count:-1}" \
+        "SLOT_PORT=${slot_port:-1234}" "ENGINE_PORT=$engine_port"; do
+      value=$(awk -F= -v key="BUILDPOOL_TAILSCALE_${entry%%=*}" '$1 == key { print $2 }' /etc/buildpool/tailscale-worker.env)
+      [[ "$value" == "${entry#*=}" ]] || return 1
+    done
+  elif systemctl is-active --quiet buildpool-tailscale-worker.service; then
+    return 1
+  fi
+  existing=$(docker ps -a --format '{{.Names}}') || return 1
+  for ((index=0; index<${slot_count:-1}; index++)); do
+    name="dagger-engine-slot-$((index + 1))"
+    cache="dagger-engine-cache-slot-$((index + 1))"
+    network="dagger-bp$((index + 1))"
+    if ((index == 0)); then name=dagger-engine; cache=dagger-engine-cache; network=dagger; fi
+    allowed[$name]=1
+    docker volume inspect "$cache" >/dev/null || return 1
+    if grep -Fxq "$name" <<<"$existing"; then
+      args=$(docker inspect -f '{{join .Args " "}}' "$name") || return 1
+      [[ " $args " == *" --addr tcp://127.0.0.1:$((engine_port + index)) "* \
+        && " $args " == *" --network-name $network "* ]] || return 1
+      mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/dagger"}}{{.Name}}{{end}}{{end}}' "$name") || return 1
+      [[ "$mount" == "$cache" ]] || return 1
+      if [[ -n "$slot_count" ]]; then
+        [[ $(docker inspect -f '{{index .Config.Labels "buildpool.slot-engine"}}' "$name") == true ]] || return 1
+        read -r cpus memory < <(docker inspect -f '{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}' "$name")
+        [[ "$cpus $memory" == "$((slot_cpus * 1000000000)) $((slot_memory * 1048576))" ]] || return 1
+      elif [[ $(docker inspect -f '{{index .Config.Labels "buildpool.slot-engine"}}' "$name") == true ]]; then
+        return 1
+      fi
+    fi
+  done
+  while read -r name; do
+    if [[ "$name" == dagger-engine-slot-* && -z "${allowed[$name]:-}" ]]; then return 1; fi
+  done <<<"$existing"
+  labelled=$(docker ps -a --filter label=buildpool.slot-engine=true --format '{{.Names}}') || return 1
+  while read -r name; do
+    if [[ -n "$name" && ( -z "$slot_count" || -z "${allowed[$name]:-}" ) ]]; then return 1; fi
+  done <<<"$labelled"
+  if [[ -n "$slot_count" ]]; then
+    [[ -x /etc/buildpool/dagger-bin/dnsmasq && -f /etc/buildpool/dagger-xtables.lock ]] || return 1
+  fi
+}
+
+if [[ -n "$runtime_reapply" ]]; then
+  if ((EUID != 0)) || ! runtime_reapply_prerequisites; then
+    printf '%s\n' 'The enrolled worker is not ready for runtime-only reapply.' >&2
+    exit 2
+  fi
+  [[ "$runtime_reapply" != "check-$BUILDPOOL_RUNTIME_REAPPLY_CONTRACT" ]] || exit 0
+fi
+
 # 1. The user and every file, before any package install: apt starts Docker as
 # soon as it installs it, and Docker must find the firewall requirement then.
 # The nftables file needs the user when it loads.
+if [[ -z "$runtime_reapply" ]]; then
 if ! id buildpool-egress >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin buildpool-egress
 fi
@@ -260,24 +341,32 @@ apt_retry() {
 apt_retry apt-get -o DPkg::Lock::Timeout=300 update -qq
 apt_retry apt-get -o DPkg::Lock::Timeout=300 install -y -qq curl docker.io nftables
 systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
+fi
 
 egress_download=$(mktemp /usr/local/bin/.buildpool-egress.XXXXXX)
+if [[ -n "$runtime_reapply" ]]; then
+  install -m 0700 -- "$BUILDPOOL_STAGED_EGRESS" "$egress_download"
+else
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
   --retry 3 --max-time 120 --output "$egress_download" \
   "https://github.com/pecheriere/buildpool/releases/download/$EGRESS_TAG/buildpool-egress-linux-amd64"
+fi
 printf '%s  %s\n' "$EGRESS_SHA256" "$egress_download" | sha256sum --check --status
+worker_mutation_started=yes
 chmod 0755 "$egress_download"
 mv -f "$egress_download" /usr/local/bin/buildpool-egress
 egress_download=
 
 # 3. Load the firewall before Docker. `enable --now` would load nothing on a
 # reapply, because the oneshot unit stays active, so restart it.
+if [[ -z "$runtime_reapply" ]]; then
 nft -c -f /etc/buildpool/buildpool.nft
 systemctl daemon-reload
 systemctl enable buildpool-firewall
 systemctl restart buildpool-firewall
 sysctl --system >/dev/null
 systemctl restart systemd-resolved
+fi
 
 withdraw_slot_forwards() {
   local previous=$1
@@ -347,16 +436,17 @@ withdraw_slot_forwards() {
     return 1
   fi
 }
-withdraw_slot_forwards /etc/buildpool/tailscale-worker.env
-
-# A controlled reapply can follow a recent Docker start or rollback.
-systemctl reset-failed docker.service docker.socket
-systemctl restart docker
+if [[ -z "$runtime_reapply" ]]; then
+  withdraw_slot_forwards /etc/buildpool/tailscale-worker.env
+  # A controlled reapply can follow a recent Docker start or rollback.
+  systemctl reset-failed docker.service docker.socket
+  systemctl restart docker
+fi
 
 # 4. Replace the engines, keeping their cache volumes.
 previous_slot_engines=$(docker ps -aq --filter label=buildpool.slot-engine=true)
 remove_engines
-if [[ -n "$slot_count$previous_slot_engines" ]]; then
+if [[ -z "$runtime_reapply" && -n "$slot_count$previous_slot_engines" ]]; then
   # Slot 1's bridge shrinks from /16 to /24 when enabling allocations.
   # Clear the reserved bridges only after all their engines have stopped.
   for ((number=1; number<=64; number++)); do
@@ -393,12 +483,15 @@ verify_slot_limits() {
   fi
 }
 
+docker_run=(docker run)
+if [[ -n "$runtime_reapply" ]]; then docker_run+=(--pull=never); fi
 if [[ -z "$slot_count" ]]; then
-  docker run -d --name dagger-engine --privileged --network host \
+  "${docker_run[@]}" -d --name dagger-engine --privileged --network host \
     --restart unless-stopped -v dagger-engine-cache:/var/lib/dagger \
     "$ENGINE_IMAGE" \
     --addr "tcp://127.0.0.1:$engine_port" --network-name dagger --network-cidr 10.87.0.0/16
 else
+  if [[ -z "$runtime_reapply" ]]; then
   install -d -m 0755 /etc/buildpool/dagger-bin
   # Engines share the host network and must serialize their CNI iptables
   # operations even though their filesystems are separate.
@@ -413,6 +506,7 @@ done
 exit 127
 EOF
   chmod 0755 /etc/buildpool/dagger-bin/dnsmasq
+  fi
   for ((index=0; index<slot_count; index++)); do
     number=$((index + 1))
     name="dagger-engine-slot-$number"
@@ -421,7 +515,7 @@ EOF
     if ((index == 0)); then name=dagger-engine; cache=dagger-engine-cache; network=dagger; fi
     allocation=("${cpu_ids[@]:host_cpus+index*slot_cpus:slot_cpus}")
     cpuset=$(IFS=,; printf '%s' "${allocation[*]}")
-    docker run -d --name "$name" --label buildpool.slot-engine=true \
+    "${docker_run[@]}" -d --name "$name" --label buildpool.slot-engine=true \
       --privileged --network host --cgroupns private --restart unless-stopped \
       --cpus "$slot_cpus" --cpuset-cpus "$cpuset" \
       --memory "${slot_memory}m" --memory-swap "${slot_memory}m" \
@@ -437,12 +531,12 @@ fi
 
 # Docker brings up the bridge as the engine starts. The service retries its
 # bind after reboot, and a bootstrap checks that the proxy is listening.
-systemctl enable buildpool-egress.service
+if [[ -z "$runtime_reapply" ]]; then systemctl enable buildpool-egress.service; fi
 systemctl restart buildpool-egress.service
 curl --fail --silent --show-error --noproxy '*' --retry 12 --retry-all-errors \
   --retry-delay 1 --max-time 2 http://10.87.0.1:3128/attest >/dev/null
 
-if [[ -n "$tailnet_client" ]]; then
+if [[ -z "$runtime_reapply" && -n "$tailnet_client" ]]; then
   install -d -m 0755 /etc/systemd/system/tailscaled.service.d /usr/local/libexec
   printf '%s\n' 'FLAGS="--tun=userspace-networking"' >/etc/buildpool/tailscaled.env
   cat >/etc/systemd/system/tailscaled.service.d/50-buildpool-userspace.conf <<'EOF'
