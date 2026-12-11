@@ -4,6 +4,10 @@ mod client;
 mod database;
 #[cfg(feature = "engine")]
 mod fleet_runtime;
+#[cfg(feature = "engine")]
+mod fleet_replacement;
+#[cfg(feature = "engine")]
+pub(crate) use fleet_replacement::{Replacement, Retirement};
 mod protocol;
 #[cfg(feature = "engine")]
 mod server;

@@ -10,6 +10,8 @@ use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+pub(crate) const RECONCILE_GATE: &str = ".fleet-reconcile";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Candidate {
     pub worker: Worker,
@@ -325,7 +327,7 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
     if now_ms().saturating_sub(inventory.refreshed_ms) < 2_000 {
         return Ok(inventory);
     }
-    let Some(_guard) = slots.exclusive(".fleet-reconcile")? else {
+    let Some(_guard) = slots.exclusive(RECONCILE_GATE)? else {
         return Ok(
             if now_ms().saturating_sub(inventory.refreshed_ms) <= 20_000 {
                 inventory
@@ -433,19 +435,33 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
         }
     }
     for (i, (fleet, group)) in view.fleets.iter().enumerate() {
+        let replacement = slots.fleet_replacement(&fleet.group, group)?;
         let demand = &fleet_demand[i];
         let desired =
-            capacities[i].scale_target(demand.count, demand.oldest, fleet.scale_after_seconds);
+            capacities[i].scale_target(demand.count, demand.oldest, fleet.scale_after_seconds)
+                .max(replacement.minimum_desired(capacities[i].ceiling));
         let scaling_out = desired > group.desired;
         if scaling_out {
             let requested = now_ms();
             aws.resize(&fleet.group, desired).await?;
             slots.save_state(&format!("capacity-{}", fleet.name), &requested)?;
         }
+        if !scaling_out
+            && group.desired <= capacities[i].ceiling
+            && let Some(intent) = &replacement.retirement
+            && let Some(_spare_gate) = slots.exclusive(&format!("ec2-{}", intent.spare_instance))?
+            && slots.start_replacement_request(
+                &fleet.group, group, intent, i64::try_from(now_ms()).unwrap_or(i64::MAX),
+            )?
+        {
+            aws.retire_for_replacement(&intent.instance).await?;
+        }
+        let allow_idle_retirement = replacement.allows_idle_retirement();
         let mut removed = false;
         for member in group.members.iter().filter(|member| member.in_service) {
             let worker = fleet_worker(fleet, &member.id);
             if !scaling_out
+                && allow_idle_retirement
                 && !removed
                 && group.desired > group.min
                 && retire_idle(slots, &worker, fleet.idle_seconds, &requests, |request| {
@@ -645,6 +661,7 @@ max_instances = 1"#,
                             min: 0,
                             max: 1,
                             members: vec![],
+                            counts_instances: true,
                         },
                     )
                 })

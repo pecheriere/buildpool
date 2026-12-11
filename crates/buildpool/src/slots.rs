@@ -1,4 +1,7 @@
-use crate::{Worker, aws::Member, controller::Database, fleet::FleetMembership, queue::Request};
+use crate::{
+    Worker, aws::{Group, Member}, controller::{Database, Replacement, Retirement},
+    fleet::FleetMembership, queue::Request,
+};
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -252,6 +255,26 @@ impl Slots {
         match self {
             Self::Files(_) => Ok(true),
             Self::Sqlite(database) => database.fleet_runtime_ready(worker, fleet),
+        }
+    }
+
+    pub(crate) fn fleet_replacement(&self, group: &str, actual: &Group) -> Result<Replacement> {
+        match self {
+            Self::Files(_) => Ok(Replacement::default()),
+            Self::Sqlite(database) => database.fleet_replacement(group, actual),
+        }
+    }
+
+    pub(crate) fn start_replacement_request(
+        &self,
+        group: &str,
+        actual: &Group,
+        intent: &Retirement,
+        now: i64,
+    ) -> Result<bool> {
+        match self {
+            Self::Files(_) => Ok(false),
+            Self::Sqlite(database) => database.start_replacement_request(group, actual, intent, now),
         }
     }
 

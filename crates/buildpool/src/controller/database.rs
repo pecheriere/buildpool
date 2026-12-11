@@ -345,6 +345,7 @@ impl Database {
         ensure!(version <= 2, "database uses a newer schema version");
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(super::fleet_runtime::SCHEMA)?;
+        conn.execute_batch(super::fleet_replacement::SCHEMA)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if version == 0 {
             tx.pragma_update(None, "user_version", 1)?;

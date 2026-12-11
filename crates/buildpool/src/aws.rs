@@ -26,6 +26,7 @@ pub(crate) struct Group {
     pub min: u32,
     pub max: u32,
     pub members: Vec<Member>,
+    pub counts_instances: bool,
 }
 
 #[derive(Clone)]
@@ -36,6 +37,7 @@ pub(crate) struct Member {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LaunchTemplate {
     pub id: String,
     pub version: String,
@@ -202,6 +204,11 @@ impl Aws {
                 .context("missing ASG maximum size")?
                 .try_into()?,
             members,
+            counts_instances: group.mixed_instances_policy()
+                .and_then(|mixed| mixed.launch_template())
+                .is_none_or(|template| template.overrides().iter().all(|overrides| {
+                    overrides.weighted_capacity().is_none_or(|weight| weight == "1")
+                })),
         })
     }
 
@@ -217,10 +224,18 @@ impl Aws {
     }
 
     pub(crate) async fn retire(&self, id: &str) -> Result<()> {
+        self.terminate(id, true).await
+    }
+
+    pub(crate) async fn retire_for_replacement(&self, id: &str) -> Result<()> {
+        self.terminate(id, false).await
+    }
+
+    async fn terminate(&self, id: &str, decrement: bool) -> Result<()> {
         self.scaling
             .terminate_instance_in_auto_scaling_group()
             .instance_id(id)
-            .should_decrement_desired_capacity(true)
+            .should_decrement_desired_capacity(decrement)
             .send()
             .await
             .with_context(|| format!("scaling in EC2 instance {id}"))?;

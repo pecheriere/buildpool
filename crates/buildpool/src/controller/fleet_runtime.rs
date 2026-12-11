@@ -45,7 +45,7 @@ pub(super) struct FleetRuntimeStatus {
 }
 
 impl FleetRuntimeStatus {
-    fn allows(&self, digest: &str) -> bool {
+    pub(super) fn allows(&self, digest: &str) -> bool {
         if let Some(settled) = self.settled_runtime_sha256.as_deref() {
             return digest == settled;
         }
@@ -54,7 +54,7 @@ impl FleetRuntimeStatus {
     }
 }
 
-fn policy(conn: &Connection, group: &str) -> Result<Option<FleetRuntimeStatus>> {
+pub(super) fn policy(conn: &Connection, group: &str) -> Result<Option<FleetRuntimeStatus>> {
     Ok(conn
         .query_row(
             "SELECT generation,current_sha256,candidate_sha256,settled_sha256
@@ -114,9 +114,12 @@ pub(super) fn eligible(
     };
     let approved: Option<String> = conn
         .query_row(
-            "SELECT approved_sha256 FROM fleet_runtime_members
+            "SELECT approved_sha256 FROM fleet_runtime_members AS member
              WHERE worker=?1 AND fleet_group=?2 AND launch_id=?3 AND launch_version=?4
-               AND approved_sha256 IS NOT NULL",
+               AND approved_sha256 IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM worker_runtime_rollout
+                   WHERE worker=member.worker AND observed_runtime_sha256 IS NOT NULL
+                     AND observed_runtime_sha256 IS NOT member.approved_sha256)",
             params![worker, membership.group, launch.id, launch.version],
             |row| row.get(0),
         )
@@ -279,7 +282,14 @@ impl Database {
                 params![group, selected],
                 |row| row.get(0),
             )?;
-            if incompatible_leases {
+            let pending_retirements: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM fleet_replacement_intent WHERE fleet_group=?1 AND NOT finished
+                )",
+                [group],
+                |row| row.get(0),
+            )?;
+            if incompatible_leases || pending_retirements {
                 return Ok(None);
             }
             tx.execute(

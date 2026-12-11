@@ -120,6 +120,16 @@ impl Pool {
             .map(|entry| entry.group.as_str())
     }
 
+    pub(crate) fn fleet_capacity_limit(&self, fleet: &str) -> Option<u32> {
+        self.config
+            .aws
+            .as_ref()?
+            .fleets
+            .iter()
+            .find(|entry| entry.name == fleet)
+            .map(|entry| u32::from(entry.max_instances.get()))
+    }
+
     pub(crate) async fn fleet_group(
         &self,
         fleet: &str,
