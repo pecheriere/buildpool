@@ -84,14 +84,17 @@ fn member_is_known(conn: &Connection, worker: &str) -> Result<bool> {
 
 pub(super) fn preserves_enrolled_groups(conn: &Connection, contents: &str) -> Result<bool> {
     let mut stmt = conn.prepare("SELECT fleet_group FROM fleet_runtime")?;
-    let groups = stmt.query_map([], |row| row.get::<_, String>(0))?
+    let groups = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if groups.is_empty() {
         return Ok(true);
     }
     let config = Config::parse(contents)?;
     Ok(config.aws.is_some_and(|aws| {
-        groups.iter().all(|group| aws.fleets.iter().any(|fleet| &fleet.group == group))
+        groups
+            .iter()
+            .all(|group| aws.fleets.iter().any(|fleet| &fleet.group == group))
     }))
 }
 
@@ -217,8 +220,10 @@ impl Database {
             let Some(current) = policy(tx, group)? else {
                 return Ok(false);
             };
-            if current.generation != generation || !current.allows(observed)
-                || !member.in_service || member.launch_template.as_ref() != Some(launch)
+            if current.generation != generation
+                || !current.allows(observed)
+                || !member.in_service
+                || member.launch_template.as_ref() != Some(launch)
             {
                 return Ok(false);
             }
@@ -227,7 +232,13 @@ impl Database {
                 "UPDATE fleet_runtime_members SET approved_sha256=?5 WHERE worker=?1
                  AND fleet_group=?2 AND launch_id=?3 AND launch_version=?4
                  AND (approved_sha256 IS NULL OR approved_sha256=?5)",
-                params![format!("ec2-{}", member.id), group, launch.id, launch.version, observed],
+                params![
+                    format!("ec2-{}", member.id),
+                    group,
+                    launch.id,
+                    launch.version,
+                    observed
+                ],
             )? == 1)
         })?;
         if changed {
@@ -249,7 +260,11 @@ impl Database {
             let Some(candidate) = &current.plan.candidate_runtime_sha256 else {
                 return Ok(None);
             };
-            let selected = if use_candidate { candidate } else { &current.plan.current_runtime_sha256 };
+            let selected = if use_candidate {
+                candidate
+            } else {
+                &current.plan.current_runtime_sha256
+            };
             if generation != current.generation {
                 return Ok(None);
             }

@@ -215,7 +215,12 @@ impl Slots {
             }
             Self::Sqlite(database) => {
                 let number = if let Some(fleet) = fleet {
-                    database.lease_for_worker(&worker.name, worker.slots.get(), excluded, Some(fleet))?
+                    database.lease_for_worker(
+                        &worker.name,
+                        worker.slots.get(),
+                        excluded,
+                        Some(fleet),
+                    )?
                 } else {
                     database.lease(&worker.name, worker.slots.get(), excluded)?
                 };

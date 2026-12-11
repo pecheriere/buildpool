@@ -316,7 +316,9 @@ pub(crate) async fn refresh(config: &AwsConfig, aws: &Aws, slots: &Slots) -> Res
     let cached = || -> Result<Inventory> {
         Ok(slots
             .state::<Inventory>("aws-inventory.json")?
-            .filter(|inventory| inventory.config.as_ref() == Some(config) && inventory.has_fleet_membership)
+            .filter(|inventory| {
+                inventory.config.as_ref() == Some(config) && inventory.has_fleet_membership
+            })
             .unwrap_or_default())
     };
     let inventory = cached()?;

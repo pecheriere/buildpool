@@ -1,8 +1,12 @@
 use super::{
-    ApiError, ApiResult, App, rejected,
     super::fleet_runtime::{FleetRuntimePlan, FleetRuntimeStatus},
+    ApiError, ApiResult, App, rejected,
 };
-use crate::{aws::LaunchTemplate, config::{instance_id, valid_name}, controller::WorkerRuntimeOutcome};
+use crate::{
+    aws::LaunchTemplate,
+    config::{instance_id, valid_name},
+    controller::WorkerRuntimeOutcome,
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
@@ -46,7 +50,9 @@ async fn begin(
     if let Some(candidate) = &plan.candidate_runtime_sha256 {
         validate_digest(candidate)?;
         if candidate == &plan.current_runtime_sha256 {
-            return Err(invalid("candidate fleet runtime must differ from the current runtime"));
+            return Err(invalid(
+                "candidate fleet runtime must differ from the current runtime",
+            ));
         }
     }
     let pool = state.pool.read().await;
@@ -75,7 +81,11 @@ async fn finish(
     let group = pool.fleet_group_name(&fleet).ok_or_else(unknown)?;
     state
         .database
-        .settle_fleet_runtime(group, generation, input.outcome == WorkerRuntimeOutcome::Activate)?
+        .settle_fleet_runtime(
+            group,
+            generation,
+            input.outcome == WorkerRuntimeOutcome::Activate,
+        )?
         .map(Json)
         .ok_or_else(conflict)
 }
@@ -126,9 +136,13 @@ fn validate_name(name: &str) -> ApiResult<()> {
 
 fn validate_digest(digest: &str) -> ApiResult<()> {
     if digest.len() != 64
-        || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        return Err(invalid("fleet runtime identity must be a lowercase SHA-256 digest"));
+        return Err(invalid(
+            "fleet runtime identity must be a lowercase SHA-256 digest",
+        ));
     }
     Ok(())
 }
