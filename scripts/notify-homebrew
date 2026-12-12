@@ -10,7 +10,7 @@ fi
 
 tag=$1
 commit=${2:-}
-release_repo=pecheriere/buildpool
+release_repo=caldrin-dev/buildpool
 tap_repo=pecheriere/homebrew-tap
 
 if [ -n "$commit" ]; then

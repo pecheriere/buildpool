@@ -7,7 +7,7 @@ version = "0.7.3"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/pecheriere/buildpool"
+repository = "https://github.com/caldrin-dev/buildpool"
 
 [workspace.dependencies]
 anyhow = "1"

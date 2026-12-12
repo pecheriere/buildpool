@@ -389,7 +389,7 @@ Every crate version in `Cargo.lock` must have been published on crates.io at lea
 
 ## Security
 
-Report vulnerabilities privately through [GitHub security advisories](https://github.com/pecheriere/buildpool/security/advisories/new). See [SECURITY.md](SECURITY.md).
+Report vulnerabilities privately through [GitHub security advisories](https://github.com/caldrin-dev/buildpool/security/advisories/new). See [SECURITY.md](SECURITY.md).
 
 ## License
 
@@ -410,9 +410,9 @@ the tag.
 ```sh
 release_tag=vX.Y.Z
 release_commit=FULL_MERGED_COMMIT_SHA
-warden request release pecheriere/buildpool "$release_tag" --commit "$release_commit" \
+warden request release caldrin-dev/buildpool "$release_tag" --commit "$release_commit" \
   --goal "[Buildpool release] Publish Buildpool $release_tag"
-warden release tag pecheriere/buildpool "$release_tag"
+warden release tag caldrin-dev/buildpool "$release_tag"
 ```
 
 Buildpool uses the shared Warden release GitHub App and a dedicated tag signing
@@ -433,7 +433,7 @@ Warden-authenticated GitHub token. It requests `actions:write` for the tap if
 needed.
 
 ```sh
-token=$(warden github token --repo pecheriere/buildpool) && [ -n "$token" ] && \
+token=$(warden github token --repo caldrin-dev/buildpool) && [ -n "$token" ] && \
   GH_TOKEN="$token" scripts/notify-homebrew vX.Y.Z
 ```
 
@@ -452,7 +452,7 @@ The first crate needs a short-lived crates.io token with the `publish-new` scope
 for `buildpool`. Store it as `CARGO_REGISTRY_BOOTSTRAP_TOKEN` in the repository's
 `crates-io` Actions environment before cutting the first crate release. After it
 publishes, add a [Trusted Publisher](https://crates.io/docs/trusted-publishing)
-for owner `pecheriere`, repository `buildpool`, workflow `release.yml`, and
+for owner `caldrin-dev`, repository `buildpool`, workflow `release.yml`, and
 environment `crates-io`. Then revoke the bootstrap token and remove its secret.
 Subsequent signed releases use a temporary token from Trusted Publishing.
 
@@ -467,10 +467,10 @@ Before pinning a proxy digest in the worker bootstrap, verify the binary and
 checksum from the release's `vX.Y.Z` tag.
 
 ```sh
-gh release download "$tag" --repo pecheriere/buildpool --pattern 'buildpool-egress-linux-amd64*'
+gh release download "$tag" --repo caldrin-dev/buildpool --pattern 'buildpool-egress-linux-amd64*'
 shasum -a 256 -c buildpool-egress-linux-amd64.sha256
-gh attestation verify buildpool-egress-linux-amd64 --repo pecheriere/buildpool \
-  --signer-workflow pecheriere/buildpool/.github/workflows/release.yml \
+gh attestation verify buildpool-egress-linux-amd64 --repo caldrin-dev/buildpool \
+  --signer-workflow caldrin-dev/buildpool/.github/workflows/release.yml \
   --source-ref "refs/tags/$tag" --deny-self-hosted-runners
 ```
 
