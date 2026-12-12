@@ -264,7 +264,7 @@ systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent.service
 egress_download=$(mktemp /usr/local/bin/.buildpool-egress.XXXXXX)
 curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
   --retry 3 --max-time 120 --output "$egress_download" \
-  "https://github.com/pecheriere/buildpool/releases/download/$EGRESS_TAG/buildpool-egress-linux-amd64"
+  "https://github.com/caldrin-dev/buildpool/releases/download/$EGRESS_TAG/buildpool-egress-linux-amd64"
 printf '%s  %s\n' "$EGRESS_SHA256" "$egress_download" | sha256sum --check --status
 chmod 0755 "$egress_download"
 mv -f "$egress_download" /usr/local/bin/buildpool-egress

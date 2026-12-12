@@ -17,11 +17,11 @@ fi
 cd "$(git rev-parse --show-toplevel)"
 version=$1
 tag=v$version
-repo=https://github.com/pecheriere/buildpool.git
+repo=https://github.com/caldrin-dev/buildpool.git
 commit=$(git rev-parse HEAD)
 if [ "$(git config --get remote.origin.url)" != "$repo" ] &&
-   [ "$(git config --get remote.origin.url)" != git@github.com:pecheriere/buildpool.git ]; then
-  echo "origin must be pecheriere/buildpool" >&2
+   [ "$(git config --get remote.origin.url)" != git@github.com:caldrin-dev/buildpool.git ]; then
+  echo "origin must be caldrin-dev/buildpool" >&2
   exit 1
 fi
 if [ -n "$(git status --porcelain)" ]; then
@@ -44,8 +44,8 @@ if ! git show-ref --verify --quiet "refs/tags/$tag"; then
 fi
 tag_object=$(scripts/verify-release-tag "$tag" "$commit" "$PWD/.github/release-signers")
 git push origin "$tag_object:refs/tags/$tag"
-printf 'Track the build at %s\n' "https://github.com/pecheriere/buildpool/actions/workflows/release.yml"
-printf 'The tap automatically picks up the published release at %s\n' "https://github.com/pecheriere/buildpool/releases/tag/$tag"
+printf 'Track the build at %s\n' "https://github.com/caldrin-dev/buildpool/actions/workflows/release.yml"
+printf 'The tap automatically picks up the published release at %s\n' "https://github.com/caldrin-dev/buildpool/releases/tag/$tag"
 
 if [ "${2:-}" = --homebrew ]; then
   scripts/notify-homebrew "$tag" "$commit"
