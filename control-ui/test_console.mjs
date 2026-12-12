@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
-import {awsCost, capacity, controllerModels, currentReading, currentWorkerRate, jobOutcomes, localDay, readingWindow, selectedControllers, workerModels} from './static/observations.js';
+import {awsCost, capacity, controllerModels, currentReading, currentWorkerRate, jobOutcomes, localDay, readingWindow, selectedControllers, workerModels, workerStatus} from './static/observations.js';
 
 const oneHour = 3_600_000;
 const day = {from: 1_800_000_000_000, to: 1_800_086_400_000};
@@ -211,8 +211,15 @@ test('Studio checks distinguish a live engine from a Tart base and expire safely
     local_check: {kind: 'linux_engine', passed: true, observed_ms}};
   const base = {...worker, id: 'studio-macos', slots: 2, local_check: {...worker.local_check, kind: 'macos_base'}};
   const source = controller('Studio', 'live', 'studio', {workers: [worker, base]});
-  const states = () => workerModels(source).map(w => w.state);
-  assert.deepEqual(states(), ['running', 'base_present']);
+  const states = () => workerModels(source).map(workerStatus);
+  assert.deepEqual(states(), ['standby', 'standby']);
+  worker.leased = 1;
+  base.leased = 1;
+  assert.deepEqual(states(), ['busy', 'busy']);
+  worker.leased = null;
+  assert.deepEqual(states(), ['unknown', 'busy']);
+  worker.leased = base.leased = 0;
+  assert.deepEqual(workerModels(source).map(w => w.state), ['running', 'base_present']);
   assert.equal(capacity(source).upSlots, 3);
   assert.equal(capacity(source).unknown, 0);
   source.status = 'stale';

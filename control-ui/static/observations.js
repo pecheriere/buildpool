@@ -69,6 +69,14 @@ function inventoryState(info, controller) {
   return state;
 }
 
+// Activity labels are separate from lifecycle so a Tart template never
+// counts as a running VM in the capacity and telemetry calculations.
+export function workerStatus(worker) {
+  if (worker.provider !== 'mac' || !['running', 'base_present'].includes(worker.state)) return worker.state;
+  if (worker.controller.status !== 'live' || int(worker.leased) === null) return 'unknown';
+  return worker.leased > 0 ? 'busy' : 'standby';
+}
+
 export function workerModels(controller) {
   const known = new Map();
   for (const worker of records(controller.snapshot?.workers)) {
