@@ -102,10 +102,10 @@ h3 { font-size: 15px; font-weight: 650; }
 .controller-row .small-label { display: block; margin-top: 2px; }
 .state-tag { display: inline-flex; justify-content: end; align-items: center; gap: 5px; font: 11px / 1.3 var(--mono); white-space: nowrap; }
 .state-tag::before { content: ''; width: 7px; height: 7px; flex: none; border: 1px solid currentColor; border-radius: 50%; }
-.state-tag.live, .state-tag.ready, .state-tag.succeeded, .state-tag.busy, .state-tag.idle { color: var(--good); }
+.state-tag.base_present, .state-tag.running, .state-tag.live, .state-tag.ready, .state-tag.succeeded, .state-tag.busy, .state-tag.idle { color: var(--good); }
 .state-tag.live::before, .state-tag.ready::before, .state-tag.busy::before, .state-tag.succeeded::before, .state-tag.running::before { background: currentColor; }
-.state-tag.starting, .state-tag.stale, .state-tag.draining, .state-tag.paused, .state-tag.retiring, .state-tag.interrupted { color: var(--warning); }
-.state-tag.offline, .state-tag.unavailable, .state-tag.failed { color: var(--alert); }
+.state-tag.check_stale, .state-tag.starting, .state-tag.stale, .state-tag.draining, .state-tag.paused, .state-tag.retiring, .state-tag.interrupted { color: var(--warning); }
+.state-tag.check_failed, .state-tag.offline, .state-tag.unavailable, .state-tag.failed { color: var(--alert); }
 
 .job-summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 7px 20px; padding: 13px 15px 7px; }
 .summary-item { color: var(--muted); }
@@ -308,3 +308,22 @@ h3 { font-size: 15px; font-weight: 650; }
 .phase-cursor { display: block; width: 100%; margin: 3px 0 7px; accent-color: var(--ink); }
 .phase-readout { color: var(--ink); font: 12px var(--mono); }
 .phase-labels .highlight { box-shadow: 0 0 0 4px var(--surface); background: var(--surface); border-radius: 4px; }
+
+.job-name time { display: block; color: var(--ink); font-size: 12px; margin: 2px 0; }
+.timeline-head, .startup { display: flex; gap: 4px 14px; align-items: center; flex-wrap: wrap; }
+.timeline-head small, .startup { font-size: 12px; color: var(--muted); }
+.connection-detail { border-top: 1px solid var(--line); padding-top: 12px; }
+.connection-detail .ribbon span { height: 10px; }
+.connection-detail .phase-labels { grid-template-columns: repeat(3, minmax(0,1fr)); margin-top: 8px; }
+.connection-detail .phase-0 { --phase: #9669df; }
+.connection-detail .phase-1 { --phase: #0c9e96; }
+.connection-detail .phase-2 { --phase: #a7bfc9; }
+.startup progress { accent-color: #ffa64b; flex: 1; min-width: 80px; }
+.job-detail .cache-facts { grid-template-columns: repeat(auto-fit, minmax(min(145px,100%),1fr)); }
+@media (max-width: 740px) {
+  .job-name time { display: inline; margin-left: 8px; }
+  .job-detail { padding-block: 10px; gap: 7px; }
+  .job-detail .phase-labels { margin-block: 10px; }
+  .job-detail .phase-labels dd { font-size: 16px; }
+  .job-detail .cache-facts { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}

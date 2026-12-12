@@ -52,13 +52,47 @@ def backup(database=DB, directory=BACKUPS, keep=7):
     return destination
 
 
+# These probes belong to this installation, not to remote console entries.
+WORKER_CHECKS = {
+    ("studio", "linux/arm64"): "linux_engine",
+    ("studio-macos", "darwin/arm64"): "macos_base",
+}
+
+
+def add_worker_checks(snapshot):
+    try:
+        report = json.loads((ROOT / "health.json").read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(report, dict) or type(report.get("observed_at")) is not int:
+        return
+    checks = report.get("checks")
+    if not isinstance(checks, dict):
+        return
+    for worker in snapshot["workers"]:
+        if not isinstance(worker, dict) or worker.get("provider") != "mac" or worker.get("state") != "unknown":
+            continue
+        key = WORKER_CHECKS.get((worker.get("id"), worker.get("platform")))
+        if key and type(checks.get(key)) is bool:
+            worker["local_check"] = dict(kind=key, passed=checks[key], observed_ms=report["observed_at"] * 1000)
+
+
 def console():
+    # services.py and the console gateway are installed side by side.
+    import serve
+
+    def read(controller, resource, start, end):
+        value = serve.fetch(controller, resource, start, end)
+        if resource == "snapshot" and controller.origin == "http://127.0.0.1:7347":
+            add_worker_checks(value)
+        return value
+
     token = subprocess.check_output([
         "/usr/bin/security", "find-generic-password", "-s", "dev.buildpool.observer-token",
         "-a", getpass.getuser(), "-w", str(HOME / "Library/Keychains/login.keychain-db")
     ], text=True).strip()
     os.environ["BUILDPOOL_STUDIO_OBSERVER"] = token
-    os.execv(sys.executable, [sys.executable, str(ROOT / "serve.py"), "--config", str(ROOT / "control.toml")])
+    return serve.main(["--config", str(ROOT / "control.toml")], reader=read)
 
 
 def live():
@@ -105,7 +139,8 @@ def health():
             errors[name] = str(exc)
     status = ROOT / "health.json"
     previous = json.loads(status.read_text())["errors"] if status.exists() else {}
-    report = json.dumps(dict(observed_at=int(time.time()), errors=errors))
+    results = {name: name not in errors for name in checks}
+    report = json.dumps(dict(observed_at=int(time.time()), checks=results, errors=errors))
     tmp = status.with_suffix(".tmp")
     tmp.write_text(report)
     tmp.replace(status)

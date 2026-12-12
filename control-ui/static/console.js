@@ -1,4 +1,4 @@
-import {breakdown, bytes, cacheStats, duration, mean, phases, recentJobs} from './jobs.js';
+import {breakdown, bytes, cacheStats, connectionParts, duration, mean, phases, recentJobs, replayStatus} from './jobs.js';
 import {drawJobChart, drawMetricChart, stopObserving} from './charts.js';
 import {
   awsCost, capacity, controllerModels, currentReading, currentWorkerRate, int,
@@ -15,8 +15,12 @@ const dollars = new Intl.NumberFormat(undefined, {style: 'currency', currency: '
 const hourlyDollars = new Intl.NumberFormat(undefined, {style: 'currency', currency: 'USD', maximumFractionDigits: 4});
 const time = new Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit', timeZoneName: 'short'});
 const date = new Intl.DateTimeFormat(undefined, {weekday: 'long', month: 'long', day: 'numeric'});
+const jobDate = new Intl.DateTimeFormat(undefined, {
+  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
+});
 const timeOfDay = new Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit'});
 const states = {
+  base_present: 'Base present', check_stale: 'Check stale', check_failed: 'Check failed',
   connecting: 'Connecting', live: 'Live', stale: 'Stale', unavailable: 'Unavailable', unknown: 'Unknown',
   ready: 'Ready', busy: 'Busy', idle: 'Idle', running: 'Running', starting: 'Starting', stopping: 'Stopping',
   stopped: 'Stopped', draining: 'Draining', retiring: 'Retiring', paused: 'Paused', offline: 'Offline',
@@ -264,19 +268,25 @@ function slotMeter(worker) {
   return node('span', 'slot-count', meter, text);
 }
 
+function slotSummary(controllers) {
+  const running = knownSum(controllers.map(c => capacity(c).upSlots));
+  const onDemand = knownSum(controllers.flatMap(workerModels)
+    .filter(w => w.state === 'base_present').map(w => w.slots));
+  return [`${running ?? '—'} slots on up workers`, onDemand && `${onDemand} macOS slots on demand`].filter(Boolean).join(' · ');
+}
+
 function renderPool(selection) {
   const count = field => knownSum(selection.included.map(c => int(c.snapshot.queue?.[field])));
   const running = count('running');
   const queued = count('queued');
   const workers = selection.included.flatMap(workerModels).filter(w => w.present)
     .sort((a, b) => b.leased - a.leased || a.name.localeCompare(b.name));
-  const total = knownSum(selection.included.map(c => capacity(c).upSlots));
   const rate = formatUsd(awsCost(selection.included, view.day).rate, true);
   const busy = running === null ? 'Waiting for data' : running === 0 ? 'Pool at rest' :
     `${running} ${running === 1 ? 'job' : 'jobs'} in the pool`;
   const scheduling = count('scheduling');
   banner('Build activity', busy, [`${queued ?? '—'} queued`, scheduling && `${scheduling} scheduling`,
-    `${total ?? '—'} slots on up workers`, rate !== '—' && `EC2 est. ${rate}/hr`].filter(Boolean).join(' · '),
+    slotSummary(selection.included), rate !== '—' && `EC2 est. ${rate}/hr`].filter(Boolean).join(' · '),
     ['#jobs', 'Explore jobs →']);
   const preview = workers.slice(0, 4).map(worker => workerRow(worker, true));
   byId('worker-preview').replaceChildren(...(preview.length ? preview : [node('p', 'empty', 'No workers reported.')]));
@@ -302,26 +312,26 @@ function jobName(row) {
   return [row.operation === 'Other' ? '' : row.operation, `#${int(row.job.id) ?? '?'}`].filter(Boolean).join(' ');
 }
 
-function ribbon(values) {
+function ribbon(values, labels = phases) {
   const bar = node('div', 'ribbon');
   bar.setAttribute('aria-hidden', 'true');
   values.forEach((value, i) => {
     if (!value) return;
     const part = node('span', `phase-${i}`);
     part.style.flexGrow = String(value);
-    part.title = `${phases[i]} · ${duration(value)}`;
+    part.title = `${labels[i]} · ${duration(value)}`;
     bar.append(part);
   });
   return bar;
 }
 
-function phaseLabels(values, samples = null) {
+function phaseLabels(values, samples = null, labels = phases) {
   return node('dl', 'phase-labels', ...values.map((value, i) =>
-    node('div', `phase-${i}`, node('dt', '', phases[i]),
+    node('div', `phase-${i}`, node('dt', '', labels[i]),
       node('dd', '', duration(value)), samples ? node('small', '', `${samples[i]} observed`) : null)));
 }
 
-function cacheFacts(timings) {
+function cacheFacts(timings, attempt = false) {
   const c = cacheStats(timings);
   const count = n => timings.length === 1 ? 'Yes' : `${n} of ${timings.length} attempts`;
   const facts = [];
@@ -332,7 +342,10 @@ function cacheFacts(timings) {
   if (c.downloaded !== null) facts.push(['Source downloaded', bytes(c.downloaded)]);
   if (c.uploaded !== null) facts.push(['Source uploaded', bytes(c.uploaded)]);
   if (c.mirrors) facts.push(['Source mirror', count(c.mirrors)]);
-  if (c.fresh) facts.push(['Forced execution', count(c.fresh)]);
+  if (attempt) {
+    facts.push(['Command cache', replayStatus(timings[0])]);
+    if (c.hits === null) facts.push(['Git blob hits', 'Not measured']);
+  } else if (c.fresh) facts.push(['Command cache bypassed', count(c.fresh)]);
   return facts.length ? detailValues('cache-facts', facts) : null;
 }
 
@@ -362,7 +375,8 @@ function attemptDetail(attempt) {
   const t = attempt.timing;
   const values = breakdown(t);
   const title = [`Attempt ${attempt.number}`, attempt.outcome, attempt.worker, attempt.platform, duration(t.total_ms)].filter(Boolean);
-  const details = node('section', 'attempt', node('h3', '', title.join(' · ')), ribbon(values), phaseLabels(values));
+  const labels = phaseLabels(values);
+  const details = node('section', 'attempt', node('h3', '', title.join(' · ')), ribbon(values), labels);
   const total = knownSum(values);
   if (total && total === int(t.total_ms)) {
     const slider = node('input', 'phase-cursor');
@@ -383,7 +397,7 @@ function attemptDetail(attempt) {
       const text = `${duration(time)} · ${phases[index]} · ${duration(values[index])} (${percent.format(values[index] / total)})`;
       readout.textContent = text;
       slider.setAttribute('aria-valuetext', text);
-      details.querySelectorAll('.phase-labels > div').forEach((item, i) => item.classList.toggle('highlight', i === index));
+      labels.querySelectorAll(':scope > div').forEach((item, i) => item.classList.toggle('highlight', i === index));
     };
     slider.oninput = () => {
       view.cursors.set(attempt.number, slider.value);
@@ -393,20 +407,30 @@ function attemptDetail(attempt) {
     details.querySelector('.ribbon').after(slider, readout);
     update();
   }
-  const admission = [['EC2 start to ready', t.aws_start_to_ready_ms], ['Dagger session', t.dagger_session_ms],
-    ['Network checks', t.network_checks_ms]].filter(([, value]) => int(value) !== null);
-  if (admission.length) details.append(node('p', 'small-label', 'Within admission · ' +
-    admission.map(([name, value]) => `${name} ${duration(value)}`).join(' · ')));
-  const cache = cacheFacts([t]);
-  if (cache) details.append(cache);
+  const parts = connectionParts(t);
+  if (parts.length) {
+    const names = ['Dagger session', 'Network checks', 'Other'];
+    const heading = int(t.connection_ms) === null ? 'Connection' : `Connection · ${duration(t.connection_ms)}`;
+    details.append(node('section', 'connection-detail', node('h3', '', heading),
+      ribbon(parts, names), phaseLabels(parts, null, names)));
+  }
+  if (int(t.aws_start_to_ready_ms) !== null) {
+    const startup = node('progress');
+    startup.max = Math.max(1, int(t.queue_ms) ?? 0, t.aws_start_to_ready_ms);
+    startup.value = t.aws_start_to_ready_ms;
+    startup.setAttribute('aria-label', 'EC2 startup within admission');
+    details.append(node('div', 'startup', `EC2 start to ready · ${duration(t.aws_start_to_ready_ms)}`, startup));
+  }
+  details.append(cacheFacts([t], true));
   return details;
 }
 
 function jobDetail(row, charts) {
   const {attempts, job, worker, samples} = row;
-  const info = [['Submitted', job.submitted_ms], ['Started', job.started_ms], ['Finished', job.finished_ms]]
+  const info = [['Started', job.started_ms], ['Finished', job.finished_ms]]
     .filter(([, value]) => int(value) !== null).map(([key, value]) => `${key} ${new Date(value).toLocaleTimeString()}`);
-  const detail = node('div', 'job-detail', node('h3', '', 'Job timeline'), node('p', 'small-label', info.join(' · ')));
+  const detail = node('div', 'job-detail', node('div', 'timeline-head', node('h3', '', 'Job timeline'),
+    node('small', '', info.join(' · '))));
   if (attempts.length) {
     if (attempts[0].number > 1) detail.append(node('p', 'small-label', 'Earlier attempts unavailable.'));
     detail.append(...attempts.map(attemptDetail));
@@ -455,8 +479,14 @@ function renderRecent(selection) {
   const items = rows.map(row => {
     const {job, key, samples} = row;
     const resource = samples.map(series => series.length ? percentReading(Math.max(...series.map(p => p.value))) : '—');
-    const meta = [row.controller.label, job.worker, age(row.activity)].filter(Boolean).join(' · ');
-    const name = node('span', 'job-name', node('strong', '', jobName(row)), node('small', '', meta));
+    const meta = [row.controller.label, job.worker].filter(Boolean).join(' · ');
+    const submitted = int(job.submitted_ms);
+    const stamp = submitted === null ? null : node('time', '', jobDate.format(submitted));
+    if (stamp) {
+      stamp.dateTime = new Date(submitted).toISOString();
+      stamp.title = `Submitted · ${age(submitted) ?? jobDate.format(submitted)}`;
+    }
+    const name = node('span', 'job-name', node('strong', '', jobName(row)), stamp, node('small', '', meta));
     const values = [row.elapsed, row.wait, row.execution].map(duration).concat(resource);
     const button = node('button', 'job-grid job-row', name, statusTag(job.status),
       ...values.map((v, i) => node('span', 'job-value', node('small', '', headings[i + 2]), v)), node('span', 'chevron', '⌄'));
@@ -533,6 +563,13 @@ function renderWorkerDetail(worker) {
     ['Machine type', worker.instanceType || worker.platform || '—'], ['Placement', [worker.zone, worker.market].filter(Boolean).join(' · ') || '—']];
   const readings = [buildReading(worker, 'CPU utilization', worker.cpu), buildReading(worker, 'Memory utilization', worker.memory)];
   const diagnostics = [];
+  if (worker.localCheck) {
+    const check = worker.localCheck;
+    const name = check.kind === 'macos_base' ? 'Tart base image' : 'Linux engine';
+    const result = check.passed ? 'passed' : 'failed';
+    diagnostics.push(node('p', 'panel-note', `${name} check ${result} · ${age(check.observed_ms) ?? 'time unavailable'}` +
+      (check.kind === 'macos_base' ? '. macOS VMs start on demand.' : '.')));
+  }
   if (worker.controller.status !== 'live') diagnostics.push(node('p', 'panel-note', 'Last known worker observation.'));
   if (worker.controller.telemetry_error) diagnostics.push(node('p', 'panel-note', 'This controller could not collect telemetry.'));
   if (worker.cost) {
@@ -545,7 +582,7 @@ function renderWorkerDetail(worker) {
       coverage !== null && `${span(coverage)} observed today`, priced !== null && running > priced && `${span(running - priced)} unpriced runtime`];
     diagnostics.push(node('p', 'panel-note', costFacts.filter(Boolean).join(' · ')));
   }
-  content.replaceChildren(detailValues('worker-facts', dimensions), ...readings.map(reading => reading.detail), ...diagnostics);
+  content.replaceChildren(detailValues('worker-facts', dimensions), ...diagnostics, ...readings.map(reading => reading.detail));
   for (const reading of readings) {
     if (reading.chart) drawMetricChart(reading.chart, reading.points, view.day, reading.maxGap);
   }
@@ -577,9 +614,8 @@ function renderWorkers(selection) {
   const worker = workers.find(item => item.key === view.workerKey) || workers[0];
   view.workerKey = worker?.key || null;
   const leased = knownSum(selection.included.map(c => capacity(c).leased));
-  const slots = knownSum(selection.included.map(c => capacity(c).upSlots));
   banner('Worker capacity', leased === null ? 'Worker inventory' : `${leased} leased slots`,
-    `${slots ?? '—'} slots on up workers · ${workers.length} workers listed`);
+    `${slotSummary(selection.included)} · ${workers.length} workers listed`);
   const focused = document.activeElement?.dataset.worker;
   const groups = rows.map(([controller, list]) => {
     const title = node('h3', '', controller.label, statusTag(controllerState(controller)));
