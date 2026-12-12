@@ -12,6 +12,10 @@ The CLI is a client of the library. Placing a job takes a command, pinned enviro
 
 Buildpool accepts a configured inventory of existing engines. The AWS adapter also supports start, readiness, drain, and idle stop for a configured instance, plus scaling in configured Auto Scaling groups. AWS operations use the Rust SDK. SSM and direct Tailscale MagicDNS are selectable transports. The job path uses the same worker contract for either provider. [AWS SDK for Rust](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/welcome.html) · [Rust Auto Scaling examples](https://docs.aws.amazon.com/sdk-for-rust/latest/dg/rust_auto-scaling_code_examples.html)
 
+### Native macOS execution
+
+A `darwin/arm64` worker binds to a named local Tart base. The scheduler filters candidates by platform and base image before leasing. Each lease runs in a new clone with no upstream network, clipboard, USB or audio sharing. The driver passes the argument vector and declared environment as data. It mounts a filtered source snapshot read-only and copies it into the guest. The only writable shares are the attempt output and per-slot, per-worktree caches. Source-scoped caches also include the snapshot digest. The supervisor watches the controller pipe for cancellation, stops the VM before reading outputs, and removes the clone. Dagger session and network probe timings remain null. See [Studio operations](ops/studio/README.md).
+
 ### Job isolation on workers
 
 **[call]** The worker bootstrap (`ops/worker/bootstrap.sh`) runs the engine in the host network namespace, listening only on loopback, and loads an nftables table before Docker starts. SSM uses loopback TCP 1234. Tailscale Serve forwards tailnet TCP 1234 to loopback TCP 1235 and leaves host TCP 1234 unbound so userspace Tailscale cannot reach Dagger through its same-port fallback. From a job, the engine API and the worker's own services are never reachable, and rejected connections fail at once with "No route to host". The instance metadata address is rejected too, on top of `HttpTokens=required` and a hop limit of 1. So are the tailnet, `100.64.0.0/10` and the private ranges other than the job network. If the table does not load, Docker and the engine do not start. Jobs keep their internet access for now. Engine-side fetches (image pulls and a Dockerfile's `ADD <url>`) run in the host namespace, outside these rules, and can reach the worker's loopback, the VPC, the tailnet and a metadata `GET`; only an authenticated submitter chooses those URLs. Full deny-all and the host allowlist follow, as set out in `docs/plans/2026-12-06-job-network-isolation.md`.
@@ -90,9 +94,9 @@ Show time to a ready worker within queue wait if it overlaps. Measure each durat
 
 ## Validation
 
-Keep deployment-specific details in the untracked `AGENTS.local.md`. Run Rust builds and tests on the dedicated EC2 test worker that file names.
+Submit builds and tests through Buildpool when available. Let the scheduler choose compatible local or EC2 capacity. Direct local builds support bootstrapping and host-specific checks. Keep optional deployment details in the untracked `AGENTS.local.md`.
 
-Validate the existing execution behavior and the timing breakdown on the dedicated AWS box. For the single-box lifecycle, exercise wake from stopped, suppressing idle stop during an active job, and one clean idle stop. Before scaling the fleet, verify scale-out from zero, accounting for pending capacity, race-free scale-in, a simulated Spot interruption on retryable and non-retryable attempts, and stale completion rejection. Test hundreds of registered slots and concurrent claims against the coordinator. Mac runtime limits and parity require a separate Mac acceptance run when the owner authorizes one.
+Validate execution behavior and timing with a real Dagger engine, which can run in a local Linux VM. Use AWS to verify EC2 lifecycle and fleet behavior. For the single-box lifecycle, exercise wake from stopped, suppressing idle stop during an active job, and one clean idle stop. Before scaling the fleet, verify scale-out from zero, accounting for pending capacity, race-free scale-in, a simulated Spot interruption on retryable and non-retryable attempts, and stale completion rejection. Test hundreds of registered slots and concurrent claims against the coordinator. Verify Mac runtime limits and parity on the Mac host.
 
 ## Build, test, and CI integration
 

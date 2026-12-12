@@ -260,6 +260,7 @@ impl Config {
         );
         let mut names = HashSet::new();
         let mut engines = HashSet::new();
+        let mut mac_slots = 0u32;
         for worker in &self.workers {
             ensure!(
                 valid_name(&worker.name)
@@ -272,11 +273,29 @@ impl Config {
                 "duplicate worker: {}",
                 worker.name
             );
-            ensure!(
-                worker.platform.starts_with("linux/"),
-                "{} must specify a Linux platform",
-                worker.name
-            );
+            if worker.platform == "darwin/arm64" {
+                mac_slots += u32::from(worker.slots.get());
+                ensure!(mac_slots <= 2, "at most two macOS slots per controller");
+                ensure!(
+                    worker.provider == Provider::Mac
+                        && worker
+                            .engine
+                            .as_deref()
+                            .and_then(|e| e.strip_prefix("tart://"))
+                            .is_some_and(|base| valid_name(base) && base.starts_with("buildpool-")),
+                    "macOS workers require a local tart://buildpool-… base"
+                );
+            } else {
+                ensure!(
+                    worker.platform.starts_with("linux/")
+                        && !worker
+                            .engine
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("tart:")),
+                    "{} must specify a Linux platform and Dagger engine",
+                    worker.name
+                );
+            }
             if let Some(engine) = &worker.engine {
                 ensure!(
                     !engine.is_empty(),

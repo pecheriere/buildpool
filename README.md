@@ -1,12 +1,13 @@
 # Buildpool
 
-Buildpool sends an argument vector and a source directory to a Dagger engine. A Rust library owns worker selection, slot locks and execution. The `buildpool` binary loads configuration, forwards arguments, and returns the remote command's stdout, stderr, and exit status.
+Buildpool sends an argument vector and a source directory to a Linux Dagger engine or a disposable macOS VM. A Rust library owns worker selection, slot locks and execution. The `buildpool` binary loads configuration, forwards arguments, and returns the remote command's stdout, stderr, and exit status.
 
 ## Configuring workers
 
 Copy `buildpool.example.toml` to `buildpool.toml` and edit the inventory. It shows existing engines and optional AWS-managed capacity.
 
-- The Mac entry uses the local Dagger engine and the selected Docker context unless an engine URI is specified. Use a dedicated Colima profile to set the VM's CPU, RAM, and disk budget.
+- For native `darwin/arm64` jobs, configure a local Tart base and up to two slots. See [Studio operations](ops/studio/README.md) for provisioning, offline execution, the console and backups.
+- A Linux worker on the Mac uses the local Dagger engine and the selected Docker context unless an engine URI is specified. Use a dedicated Colima profile to set the VM's CPU, RAM, and disk budget.
 - Static AWS entries point to ready Dagger engines. Managed AWS entries can wake a configured EC2 instance or request capacity in a configured EC2 Auto Scaling group. Set each platform to match its engine's Linux architecture.
 - Use stable worker names to share slot limits. In direct mode, all invocations on the submission machine must use the same `--state-dir`. The default state directory is `.buildpool-state` beside the configuration file.
 
@@ -372,7 +373,7 @@ Use `buildpool::controller::Client` with a Buildpool dependency that sets `defau
 
 ## Development
 
-Build and test this workspace on the dedicated AWS test instance. Use the pinned Dagger v0.21.12 client and engine for the initial adapter. Run `cargo test --workspace --locked` and `cargo build --workspace --locked` there. The job command accepts any language or tool supported by the selected image.
+Use Buildpool when available and leave provider selection to the scheduler. You can also run the checks locally. Run `cargo fmt --all --check`, `cargo test --workspace --locked`, and `cargo build --workspace --locked`. For integration tests, use the pinned Dagger v0.21.12 client and engine. The job command accepts any language or tool supported by the selected image.
 
 With the test engine listening on `127.0.0.1:1234`, run `bash tests/dagger-cache-freshness.sh /path/to/buildpool tcp://127.0.0.1:1234` to check source restoration and cache reuse through the controller.
 
@@ -380,7 +381,7 @@ See [the design](DESIGN.md) for provider and scheduling boundaries and [AGENTS.m
 
 ### Continuous integration
 
-Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, and `cargo deny`. None of these need Docker, a Dagger engine or an AWS account. Checks that use a real engine or real AWS capacity are run by hand on a dedicated worker.
+Pull requests run formatting, Clippy with warnings as errors, the unit tests, the documentation build with warnings as errors, and `cargo deny`. None of these need Docker, a Dagger engine or an AWS account. Run integration checks manually with a local or remote Dagger engine. Use EC2 for checks that require AWS capacity.
 
 ### Dependency age
 

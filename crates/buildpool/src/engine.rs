@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 mod admission;
 mod readiness;
+mod tart;
 
 pub struct Pool {
     readiness: Option<readiness::Readiness>,
@@ -36,13 +37,13 @@ pub struct Pool {
 }
 
 struct Connected {
-    session: Session,
+    session: Option<Session>,
     _tunnel: Option<Tunnel>,
     slot: Slot,
     target: Option<Target>,
     connection_ms: u64,
-    dagger_session_ms: u64,
-    network_checks_ms: u64,
+    dagger_session_ms: Option<u64>,
+    network_checks_ms: Option<u64>,
 }
 
 impl Pool {
@@ -228,6 +229,9 @@ impl Pool {
             "the job timeout must be positive"
         );
         job.network.validate()?;
+        if self.request(options).platform == "darwin/arm64" {
+            tart::validate(job, &self.config)?;
+        }
         ensure!(
             matches!(job.container, ContainerSource::DockerContext(_))
                 || job.network.build == Network::None {},
@@ -421,8 +425,8 @@ impl Pool {
             report.provider = Some(slot.worker.provider);
             report.market = target.as_ref().map(|target| target.market);
             report.timing.connection_ms = Some(connection_ms);
-            report.timing.dagger_session_ms = Some(dagger_session_ms);
-            report.timing.network_checks_ms = Some(network_checks_ms);
+            report.timing.dagger_session_ms = dagger_session_ms;
+            report.timing.network_checks_ms = network_checks_ms;
             report.timing.aws_start_to_ready_ms = target
                 .as_ref()
                 .and_then(|target| target.capacity_requested_ms)
@@ -433,8 +437,21 @@ impl Pool {
                 .and_then(|target| target.slot_resources)
                 .map(|_| format!("{}-slot-{}", slot.worker.name, slot.number));
 
-            let execution = match ticket.leased(&slot.worker.name, slot.number) {
-                Ok(()) => tokio::select! {
+            let execution = match (ticket.leased(&slot.worker.name, slot.number), &session) {
+                (Ok(()), None) => {
+                    let run = tart::execute(
+                        &job,
+                        &slot,
+                        &internal_paths,
+                        &self.config.source_scoped_caches,
+                        &mut report.timing,
+                        cancel,
+                        options.timeout,
+                    )
+                    .await;
+                    Some(run)
+                }
+                (Ok(()), Some(session)) => tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
                     outcome = timeout(
@@ -462,9 +479,11 @@ impl Pool {
                         },
                     ) => Some(outcome),
                 },
-                Err(error) => Some(Ok(Err(error))),
+                (Err(error), _) => Some(Ok(Err(error))),
             };
-            let _ = timeout(Duration::from_secs(5), session.shutdown()).await;
+            if let Some(session) = session {
+                let _ = timeout(Duration::from_secs(5), session.shutdown()).await;
+            }
             drop(_tunnel);
             // A command result remains authoritative even if the worker
             // disappears just after returning it. Only a missing result can retry.

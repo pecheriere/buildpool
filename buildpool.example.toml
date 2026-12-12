@@ -21,6 +21,14 @@ source_scoped_caches = ["target"]
 # prefix = "source-blobs"
 # read_role = "arn:aws:iam::123456789012:role/buildpool-blob-reader"
 
+# Optional offline macOS VM pool. See ops/studio/README.md.
+# [[workers]]
+# name = "studio-macos"
+# provider = "mac"
+# platform = "darwin/arm64"
+# engine = "tart://buildpool-golden-gate"
+# slots = 2
+
 # A local worker must enforce the same network isolation policy as EC2.
 [[workers]]
 name = "laptop"
