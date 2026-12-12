@@ -4,6 +4,7 @@
 from argparse import ArgumentParser
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import closing
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,7 @@ from math import isfinite
 import os
 from pathlib import Path
 import re
+import sqlite3
 from threading import Lock
 from time import monotonic, time_ns
 import tomllib
@@ -84,6 +86,7 @@ class Controller:
     label: str
     origin: str
     token: str = field(repr=False)
+    local_history: Path | None = None
 
 
 def configuration(path, environ):
@@ -105,7 +108,7 @@ def configuration(path, environ):
         raise ValueError(f"configure 1 to {MAX_CONTROLLERS} controllers")
     controllers = []
     for entry in entries:
-        require_keys(entry, {"label", "url", "token_env"}, "controller")
+        require_keys(entry, {"label", "url", "token_env", "local_history"}, "controller")
         name, url, token_env = entry.get("label"), entry.get("url"), entry.get("token_env")
         if not clean_label(name) or not isinstance(url, str) or not isinstance(token_env, str):
             raise ValueError("controller requires label, url, and token_env")
@@ -117,7 +120,11 @@ def configuration(path, environ):
         origin = endpoint(url)
         if any(item.origin == origin or item.label.casefold() == name.casefold() for item in controllers):
             raise ValueError("controller labels and endpoints must be unique")
-        controllers.append(Controller(name, origin, token))
+        history = entry.get("local_history")
+        if history is not None and (not isinstance(history, str) or not Path(history).is_absolute()
+                                    or not local(urlsplit(origin).hostname)):
+            raise ValueError("local_history needs an absolute path and a loopback controller")
+        controllers.append(Controller(name, origin, token, Path(history) if history else None))
     return port, hosts, controllers
 
 
@@ -167,7 +174,70 @@ def fetch(controller, resource, start, end):
         raise ObservationError("Controller returned invalid JSON") from None
     if not valid_view(resource, value):
         raise ObservationError("Controller returned an unsupported observer response")
+    if resource == "snapshot" and controller.local_history:
+        local_attempts(controller.local_history, value)
     return value
+
+
+# Compatibility for a co-located controller predating observer attempt
+# summaries. Project only fixed labels and counters, never raw arguments or output.
+TIMING_KEYS = (
+    "queue_ms", "connection_ms", "aws_start_to_ready_ms", "dagger_session_ms",
+    "network_checks_ms", "source_sync_ms", "environment_ms", "execution_request_ms",
+    "export_ms", "total_ms", "source_uploaded_bytes", "source_downloaded_bytes",
+    "source_blob_hits", "source_blob_misses", "source_blob_reused_bytes",
+)
+FLAGS = ("source_file_cache", "forced_execution")
+COLUMNS = ", ".join(f"json_extract(record, '$.timing.{key}')" for key in TIMING_KEYS + FLAGS)
+
+
+def local_attempts(database, snapshot):
+    jobs = snapshot["jobs"]["recent"]
+    if not jobs or len(jobs) > 25 or any(not isinstance(job, dict) or "attempts" in job for job in jobs):
+        return
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            identity = db.execute("SELECT lower(hex(value)) FROM controller_state WHERE key='observer.id.v1'").fetchone()
+            if not identity or identity[0] != snapshot["controller_id"]:
+                return
+            for job in jobs:
+                if type(job.get("id")) is not int or type(job.get("submitted_ms")) is not int:
+                    continue
+                args = (job["id"], job["submitted_ms"], snapshot["observed_at_ms"])
+                category = db.execute("""
+                    SELECT CASE WHEN json_valid(spec) THEN
+                        CASE json_extract(spec, '$.job.argv[0]')
+                            WHEN 'cargo' THEN CASE json_extract(spec, '$.job.argv[1]')
+                                WHEN 'build' THEN 'Cargo build' WHEN 'test' THEN 'Cargo test'
+                                WHEN 'clippy' THEN 'Clippy' WHEN 'check' THEN 'Cargo check'
+                                ELSE 'Cargo' END
+                            WHEN 'sh' THEN 'Shell' WHEN 'bash' THEN 'Shell'
+                            WHEN 'make' THEN 'Make' WHEN 'xcodebuild' THEN 'Xcode'
+                            WHEN 'npm' THEN 'npm' WHEN 'go' THEN 'Go'
+                        END END FROM jobs WHERE id = ? AND submitted_ms = ?
+                """, args[:2]).fetchone()
+                if category:
+                    job["operation"] = category[0]
+                rows = db.execute(f"""
+                    SELECT number, {COLUMNS}
+                    FROM attempts JOIN jobs ON jobs.id = attempts.job_id
+                    WHERE job_id = ? AND jobs.submitted_ms = ? AND attempts.finished_ms <= ?
+                    ORDER BY number DESC LIMIT 16
+                """, args)
+                attempts = []
+                for number, *values in rows:
+                    timing = {key: n for key, n in zip(TIMING_KEYS, values) if type(n) is int and n >= 0}
+                    for key, flag in zip(FLAGS, values[len(TIMING_KEYS):]):
+                        if flag in (0, 1):
+                            timing[key] = bool(flag)
+                    if type(number) is int and 0 < number <= 65535:
+                        attempts.append({"number": number, "timing": timing})
+                job["attempts"] = attempts[::-1]
+    except (sqlite3.Error, OverflowError, OSError):
+        # Local history must never take a healthy observer offline.
+        return
 
 
 def bounded_body(response, deadline):

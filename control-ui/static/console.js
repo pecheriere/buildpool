@@ -323,6 +323,7 @@ function phaseLabels(values, samples = null) {
 
 function cacheFacts(timings) {
   const c = cacheStats(timings);
+  const count = n => timings.length === 1 ? 'Yes' : `${n} of ${timings.length} attempts`;
   const facts = [];
   if (c.hits !== null) {
     facts.push(['Git blob hits', c.rate === null ? 'No lookups' : `${percent.format(c.rate)} · ${c.hits} hits / ${c.misses} misses`]);
@@ -330,8 +331,8 @@ function cacheFacts(timings) {
   if (c.reused !== null) facts.push(['Blob downloads avoided', bytes(c.reused)]);
   if (c.downloaded !== null) facts.push(['Source downloaded', bytes(c.downloaded)]);
   if (c.uploaded !== null) facts.push(['Source uploaded', bytes(c.uploaded)]);
-  if (c.mirrors) facts.push(['Source mirror', `${c.mirrors} of ${timings.length} attempts`]);
-  if (c.fresh) facts.push(['Forced execution', `${c.fresh} of ${timings.length} attempts`]);
+  if (c.mirrors) facts.push(['Source mirror', count(c.mirrors)]);
+  if (c.fresh) facts.push(['Forced execution', count(c.fresh)]);
   return facts.length ? detailValues('cache-facts', facts) : null;
 }
 
@@ -440,6 +441,7 @@ function renderRecent(selection) {
   if (!options.includes(view.operation)) view.operation = '';
   select.replaceChildren(new Option('All jobs', ''), ...options.map(name => new Option(name, name)));
   select.value = view.operation;
+  select.parentElement.hidden = options.length < 2;
   const rows = all.filter(r => !view.operation || r.operation === view.operation);
   renderMeans(rows);
   const list = byId('recent-jobs');
@@ -473,6 +475,7 @@ function renderRecent(selection) {
   if (cursor) [...list.querySelectorAll('input')].find(b => b.dataset.attempt === cursor)?.focus({preventScroll: true});
   if (focused) [...list.querySelectorAll('button')].find(b => b.dataset.job === focused)?.focus({preventScroll: true});
 }
+
 function renderJobs(selection, outcomes) {
   renderJobSummary('jobs', selection, outcomes);
   const rows = outcomes?.buckets.map(bucket => [

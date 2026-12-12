@@ -78,3 +78,14 @@ count the raw payload size of distinct blobs already cached per Git object
 transfer. Byte totals include only attempts reporting those counters.
 The source mirror flag describes how source was imported. Forced execution
 means command replay was disabled. Neither indicates an engine cache hit.
+
+### Older Studio controllers
+
+On a trusted, co-located console, a loopback controller entry may set
+`local_history` to the absolute path of its SQLite database. This optional
+compatibility setting requires local read access. The default is API-only.
+After a successful observer response without attempt fields, the gateway
+opens SQLite read-only, verifies the observer ID, and looks up only numeric
+timings and flags plus fixed operation categories for the returned job IDs and
+submission timestamps. Once the observer supplies attempts,
+the gateway skips SQLite and the setting can be removed.
