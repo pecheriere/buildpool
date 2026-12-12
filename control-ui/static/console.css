@@ -327,3 +327,14 @@ h3 { font-size: 15px; font-weight: 650; }
   .job-detail .phase-labels dd { font-size: 16px; }
   .job-detail .cache-facts { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
+
+.worker-row .resource-summary { color: var(--ink); margin-top: 5px; font-size: 12px; }
+.resource-detail { padding: 15px; background: var(--paper); }
+.resource-limits { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 8px; margin: 10px 0; }
+.resource-limits dt { font-size: 12px; color: var(--muted); }
+.resource-limits dd { font-size: clamp(15px, 2vw, 20px); font-weight: 600; letter-spacing: -.03em; }
+@media (max-width: 600px) {
+  .worker-row:has(.resource-summary) { grid-template-columns: minmax(0,1fr) auto; }
+  .worker-row:has(.resource-summary) > span:first-child { grid-row: span 2; }
+  .worker-row:has(.resource-summary) .slot-count { justify-self: end; }
+}

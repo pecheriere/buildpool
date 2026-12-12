@@ -102,3 +102,20 @@ fn partial_inventories_keep_known_spend_without_bridging_failed_observations() {
     assert_eq!(view["workers"][0]["cost"]["accrued_micro_usd"], 90_000);
     assert_eq!(view["workers"][1]["cost"]["accrued_micro_usd"], 30_000);
 }
+
+#[test]
+fn worker_telemetry_reports_configured_limits_without_dividing_the_host() {
+    let observer = ObserverTelemetry::default();
+    let at = now();
+    let mut limited = observation("limited", Provider::Aws, at);
+    limited.worker.vcpu_per_slot = Some(6);
+    limited.worker.memory_mib_per_slot = Some(12288);
+    let shared = observation("shared", Provider::Aws, at);
+    observer.publish(aws_poll(Some(at), true, vec![limited, shared], &[]), None);
+    let data = serde_json::to_value(observer.view(at - 1000, at)).unwrap();
+    let rows = &data["workers"];
+    assert_eq!(rows[0]["vcpu_per_slot"], 6);
+    assert_eq!(rows[0]["memory_mib_per_slot"], 12288);
+    assert_eq!(rows[1].get("vcpu_per_slot"), Some(&Value::Null));
+    assert_eq!(rows[1].get("memory_mib_per_slot"), Some(&Value::Null));
+}

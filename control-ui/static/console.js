@@ -548,6 +548,39 @@ function buildReading(worker, name, reading) {
   return {detail, chart, points, maxGap: readingWindow(reading, view.day, now).chartGap};
 }
 
+function ram(mib) {
+  return mib % 1024 === 0 ? `${mib / 1024} GiB` : `${mib} MiB`;
+}
+
+function resourceSummary(worker) {
+  const {mode, cpu, memory, host} = worker.resources;
+  const scope = {vm: 'per VM', limited: 'per slot', shared: 'shared', unknown: 'limits unknown'}[mode];
+  if (cpu && memory) return `${cpu} vCPU · ${ram(memory)} RAM · ${scope}`;
+  if (host) return `${host.cpu} vCPU · ${ram(host.memory)} RAM · host default · ${scope}`;
+  return mode === 'shared' ? 'Shared CPU and RAM' : 'Slot limits unavailable';
+}
+
+function resourceDetail(worker) {
+  const {mode, cpu, memory, host} = worker.resources;
+  const shared = mode === 'shared';
+  const useHost = !cpu && host;
+  const cores = useHost ? host.cpu : cpu;
+  const size = useHost ? host.memory : memory;
+  const heading = useHost ? 'Instance defaults' : shared ? 'Shared VM resources' : 'Resources per slot';
+  const note = {
+    vm: 'Each leased slot gets a separate VM with this allocation.',
+    limited: 'Each slot has a dedicated Dagger engine with CPU and memory limits.',
+    shared: 'Slots share one engine. Buildpool sets no individual CPU or RAM cap.',
+    unknown: 'Per-slot limits were not reported.',
+  }[mode];
+  const facts = detailValues('resource-limits', [
+    ['CPU', cores ? `${cores} vCPU` : '—'],
+    ['RAM', size ? ram(size) : '—'],
+    ['Slot capacity', worker.slots ?? '—'],
+  ]);
+  return node('section', 'resource-detail', node('h3', '', heading), facts, node('p', 'small-label', note));
+}
+
 function renderWorkerDetail(worker) {
   const slotLabel = worker?.slots ?? '—';
   label('worker-detail-heading', worker?.name || 'Worker details');
@@ -585,7 +618,7 @@ function renderWorkerDetail(worker) {
       coverage !== null && `${span(coverage)} observed today`, priced !== null && running > priced && `${span(running - priced)} unpriced runtime`];
     diagnostics.push(node('p', 'panel-note', costFacts.filter(Boolean).join(' · ')));
   }
-  content.replaceChildren(detailValues('worker-facts', dimensions), ...diagnostics, ...readings.map(reading => reading.detail));
+  content.replaceChildren(detailValues('worker-facts', dimensions), resourceDetail(worker), ...diagnostics, ...readings.map(reading => reading.detail));
   for (const reading of readings) {
     if (reading.chart) drawMetricChart(reading.chart, reading.points, view.day, reading.maxGap);
   }
@@ -593,14 +626,16 @@ function renderWorkerDetail(worker) {
 
 function workerRow(worker, preview = false) {
   const meta = [preview && view.controllers.length > 1 && worker.controller.label, worker.instanceType, worker.platform].filter(Boolean).join(' · ');
-  const description = node('span', '', node('strong', '', worker.name), meta ? node('small', '', meta) : null);
+  const resources = preview ? '' : resourceSummary(worker);
+  const description = node('span', '', node('strong', '', worker.name), meta ? node('small', '', meta) : null,
+    resources ? node('small', 'resource-summary', resources) : null);
   const slots = worker.leased === null ? '—' : worker.slots === null ? String(worker.leased) : `${worker.leased} / ${worker.slots}`;
   const badge = statusTag(workerStatus(worker));
   const button = node('button', 'worker-row', description, badge, slotMeter(worker));
   if (!preview) button.dataset.worker = worker.key;
   button.type = 'button';
   if (!preview) button.setAttribute('aria-pressed', String(worker.key === view.workerKey));
-  button.setAttribute('aria-label', `${worker.name}, ${badge.textContent}, ${slots} leased slots`);
+  button.setAttribute('aria-label', [worker.name, badge.textContent, `${slots} leased slots`, resources].filter(Boolean).join(', '));
   button.addEventListener('click', () => {
     view.workerKey = worker.key;
     if (preview) {
