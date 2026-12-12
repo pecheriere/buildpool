@@ -207,6 +207,26 @@ Workers must pass the isolation probe before a job starts. Upgrade the worker
 bootstrap and controller together. A local engine becomes eligible once it
 enforces the same rules as the EC2 workers.
 
+Controller mode can move the full isolation probe into the background for
+one static Linux VM on a Mac with an explicit Unix engine socket. Set
+`BUILDPOOL_READINESS` in the controller's service environment to a JSON
+object with `worker`, `engine` (the exact configured URI) and `command`
+(an absolute verifier executable followed by its fixed arguments). Keep
+the executable, arguments and socket forward under operator control and
+outside the workspace. The checker runs with a clean environment and a
+three-second deadline. It must inspect the live firewall and engine against
+approved settings, exit successfully and print exactly one 64-digit hex
+generation followed by a newline. The generation must change when the
+worker, network policy or engine is replaced.
+
+The controller runs the checker on every admission and polls it in the
+background every five seconds. It runs the full probe at startup, after a
+generation change and once the last success is 45 seconds old. An error,
+a changed generation or a proof aged 60 seconds blocks new admissions until
+verification succeeds again. Jobs needing the proxy still verify its key
+on each admission. Without enrollment, direct mode and all other Linux
+workers continue to run the full probe per job.
+
 Jobs start with outbound network access blocked. Use repeated
 `--allow-host HOST` flags for HTTPS hosts the command can reach, or
 `--build-allow-host HOST` for a Dockerfile build. HTTP submissions include a

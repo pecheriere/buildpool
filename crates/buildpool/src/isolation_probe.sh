@@ -27,7 +27,7 @@ check_tcp() {
 }
 
 check_dns() {
-    if output=$(timeout 3 nslookup example.com 10.87.0.1 2>&1); then
+    if output=$(timeout 3 nslookup "$@" example.com 10.87.0.1 2>&1); then
         printf 'dns=answered\n'
         return
     else
@@ -48,21 +48,28 @@ check() {
         engine) check_tcp engine 10.87.0.1 1234 ;;
         ssh) check_tcp ssh 10.87.0.1 22 ;;
         metadata) check_tcp metadata 169.254.169.254 80 ;;
-        dns) check_dns ;;
     esac
 }
 
-spaced_checks() {
-    # The worker's ICMP reject replies are rate-limited per destination.
-    # Space checks from the same container so each can see its own reject.
+checks() {
+    # Keep the checks serial. Concurrent connects can exhaust the kernel's
+    # ICMP reject budget for this container. Add spacing only on retry.
     for probe in internet engine ssh metadata; do
         check "$probe"
-        sleep 1
+        if [ "$1" = retry ]; then
+            sleep 1
+        fi
     done
-    check dns
+    # BusyBox can wait half its DNS timeout before reporting a reject.
+    # Keep its default on the spaced retry if the first reply was lost.
+    if [ "$1" = retry ]; then
+        check_dns
+    else
+        check_dns -timeout=1
+    fi
 }
 
-results=$(spaced_checks)
+results=$(checks initial)
 
 # Retry a lost reply only if every other result was a positive reject.
 retry=no
@@ -77,7 +84,7 @@ $results
 EOF
 
 if [ "$retry" = yes ]; then
-    spaced_checks
+    checks retry
 else
     printf '%s\n' "$results"
 fi

@@ -259,6 +259,12 @@ impl Pool {
         (job_timeout, storage): (Duration, bool),
     ) -> Result<Connected> {
         let start = Instant::now();
+        let readiness = self
+            .readiness
+            .as_ref()
+            .filter(|r| target.is_none() && r.matches(&slot.worker))
+            .map(|r| r.socket_id().map(|id| (r, id)))
+            .transpose()?;
         let connection_timeout = if target.is_some() {
             MANAGED_CONNECTION_TIMEOUT
         } else {
@@ -314,10 +320,15 @@ impl Pool {
             if let Some(resources) = resources {
                 session.verify_slot_profile(slot.number, resources).await?;
             }
-            session.probe_isolation(&slot.worker, resources).await?;
+            if readiness.is_none() {
+                session.probe_isolation(&slot.worker, resources).await?;
+            }
             if verify_proxy {
                 let egress = self.egress.as_ref().context("egress signer missing")?;
                 session.probe_proxy(&slot.worker, egress).await?;
+            }
+            if let Some((ready, socket)) = readiness {
+                ready.admit(socket).await?;
             }
             Ok::<_, anyhow::Error>(())
         })
