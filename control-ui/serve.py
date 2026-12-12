@@ -432,16 +432,16 @@ def static_assets(folder):
     }
 
 
-def main():
+def main(argv=None, reader=fetch):
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True, help="Path to the control console's TOML config")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     try:
         port, hosts, controllers = configuration(args.config, os.environ)
         assets = static_assets(Path(__file__).parent / "static")
     except (OSError, ValueError) as error:
         parser.exit(2, f"buildpool console: {error}\n")
-    observer = Observer(controllers)
+    observer = Observer(controllers, reader=reader)
     try:
         with ConsoleServer(port, hosts, observer, assets) as server:
             print(f"Buildpool console listening on http://127.0.0.1:{port}", flush=True)

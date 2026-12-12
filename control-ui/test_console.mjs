@@ -157,7 +157,7 @@ test('uses elapsed sampling cadence for sparse and downsampled metric series', (
   });
 });
 
-import {breakdown, bytes, cacheStats, duration, mean, recentJobs} from './static/jobs.js';
+import {breakdown, bytes, cacheStats, connectionParts, duration, mean, recentJobs, replayStatus} from './static/jobs.js';
 
 test('connection is part of admission, overlapping startup is contextual, absent measurements stay unknown', () => {
   assert.deepEqual(breakdown({queue_ms: 350, connection_ms: 200, aws_start_to_ready_ms: 275,
@@ -203,4 +203,38 @@ test('job history matches controller, time window and worker, and keeps retries 
   assert.deepEqual(single[1].samples, [[], []]);
   assert.equal(single[0].elapsed, 990);
   assert.equal(rows.find(r => r.job.id === 4).execution, null);
+});
+
+test('Studio checks distinguish a live engine from a Tart base and expire safely', () => {
+  const observed_ms = Date.now();
+  const worker = {id: 'studio', provider: 'mac', state: 'unknown', slots: 3, leased: 0,
+    local_check: {kind: 'linux_engine', passed: true, observed_ms}};
+  const base = {...worker, id: 'studio-macos', slots: 2, local_check: {...worker.local_check, kind: 'macos_base'}};
+  const source = controller('Studio', 'live', 'studio', {workers: [worker, base]});
+  const states = () => workerModels(source).map(w => w.state);
+  assert.deepEqual(states(), ['running', 'base_present']);
+  assert.equal(capacity(source).upSlots, 3);
+  assert.equal(capacity(source).unknown, 0);
+  source.status = 'stale';
+  assert.deepEqual(states(), ['check_stale', 'check_stale']);
+  source.status = 'live';
+  worker.local_check.passed = false;
+  base.local_check.observed_ms -= 601000;
+  assert.deepEqual(states(), ['check_failed', 'check_stale']);
+  worker.maintenance = 'paused';
+  base.state = 'offline';
+  assert.deepEqual(states(), ['paused', 'offline']);
+});
+
+test('connection graph excludes overlapping startup and keeps absent substeps unknown', () => {
+  assert.deepEqual(connectionParts({connection_ms: 206, dagger_session_ms: 81, network_checks_ms: 124,
+    aws_start_to_ready_ms: 200}), [81, 124, 1]);
+  assert.deepEqual(connectionParts({connection_ms: 100, network_checks_ms: 60}), [null, 60, 40]);
+  assert.deepEqual(connectionParts({connection_ms: 0}), []);
+  assert.deepEqual(connectionParts({connection_ms: 10, dagger_session_ms: 11}), [11, null, null]);
+});
+
+test('a source mirror or fast command does not establish a command replay hit', () => {
+  assert.equal(replayStatus({source_file_cache: true, execution_request_ms: 1}), 'Hit or miss unreported');
+  assert.equal(replayStatus({forced_execution: true}), 'Bypassed · forced run');
 });

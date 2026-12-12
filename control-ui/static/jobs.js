@@ -86,3 +86,19 @@ export function cacheStats(timings) {
     mirrors: timings.filter(t => t.source_file_cache === true).length,
     fresh: timings.filter(t => t.forced_execution === true).length};
 }
+
+// Session setup and the subsequent checks are sequential inside connection.
+// AWS startup may overlap both and must be shown independently.
+export function connectionParts(timing) {
+  const setup = int(timing.dagger_session_ms);
+  const checks = int(timing.network_checks_ms);
+  if (setup === null && checks === null) return [];
+  const connection = int(timing.connection_ms);
+  const measured = (setup ?? 0) + (checks ?? 0);
+  return [setup, checks, connection !== null && connection >= measured ? connection - measured : null];
+}
+
+export function replayStatus(timing) {
+  if (timing.forced_execution === true) return 'Bypassed · forced run';
+  return 'Hit or miss unreported';
+}

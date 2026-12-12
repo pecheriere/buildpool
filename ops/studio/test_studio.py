@@ -128,3 +128,24 @@ class Studio(unittest.TestCase):
             with patch.object(services.time, "time", return_value=10**12):
                 with self.assertRaises(RuntimeError):
                     services.recent()
+
+    def test_console_only_shares_matching_worker_check_results(self):
+        workers = [dict(provider="mac", id="studio", platform="linux/arm64", state="unknown"),
+                   dict(provider="mac", id="studio-macos", platform="darwin/arm64", state="unknown")]
+        workers.extend([dict(workers[0], state="stopped"), dict(workers[0], id="different")])
+        snapshot = {"workers": workers}
+        with patch.object(services, "ROOT", self.root):
+            services.add_worker_checks(snapshot)
+            status = self.root / "health.json"
+            status.write_text(json.dumps({"observed_at": 42, "errors": {}}))
+            services.add_worker_checks(snapshot)
+            self.assertFalse(any("local_check" in worker for worker in workers))
+            status.write_text(json.dumps({"observed_at": 42, "checks": {"linux_engine": False},
+                                          "errors": {"linux_engine": "private diagnostic"}}))
+            services.add_worker_checks(snapshot)
+            self.assertEqual(workers[0]["local_check"], {"kind": "linux_engine", "passed": False, "observed_ms": 42000})
+            self.assertNotIn("private diagnostic", json.dumps(snapshot))
+            self.assertFalse(any("local_check" in worker for worker in workers[1:]))
+            status.write_text(json.dumps({"observed_at": 45, "checks": {"macos_base": True}}))
+            services.add_worker_checks(snapshot)
+            self.assertTrue(workers[1]["local_check"]["passed"])

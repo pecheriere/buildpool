@@ -55,6 +55,20 @@ export function controllerModels(payload) {
   }));
 }
 
+function inventoryState(info, controller) {
+  const state = info.state || 'unknown';
+  if (state !== 'unknown' || info.provider !== 'mac') return state;
+  if (['paused', 'retiring', 'draining'].includes(info.maintenance)) return info.maintenance;
+  const check = info.local_check;
+  if (!check || typeof check.passed !== 'boolean') return state;
+  // Studio checks run every five minutes. Allow one missed poll.
+  if (controller.status !== 'live' || !fresh(check.observed_ms, Date.now(), 600_000)) return 'check_stale';
+  if (!check.passed) return 'check_failed';
+  if (check.kind === 'linux_engine') return 'running';
+  if (check.kind === 'macos_base') return 'base_present';
+  return state;
+}
+
 export function workerModels(controller) {
   const known = new Map();
   for (const worker of records(controller.snapshot?.workers)) {
@@ -75,7 +89,8 @@ export function workerModels(controller) {
       provider: info?.provider || metric?.provider,
       platform: info?.platform || metric?.platform,
       present: Boolean(info),
-      state: info ? info.state || 'unknown' : metric?.state || metric?.lifecycle || 'unknown',
+      localCheck: info?.local_check,
+      state: info ? inventoryState(info, controller) : metric?.state || metric?.lifecycle || 'unknown',
       telemetryLifecycle: metric?.lifecycle,
       slots: int(info?.slots),
       leased: int(info?.leased),
@@ -139,10 +154,10 @@ export function capacity(controller) {
   const workers = workerModels(controller).filter(worker => worker.present);
   const up = workers.filter(worker => OBSERVED_BOX_STATES.has(worker.state));
   const assignmentCandidates = up.filter(worker => READY_BOX_STATES.has(worker.state) || worker.state === 'running');
-  const unknown = workers.filter(worker => worker.state === 'unknown').length;
+  const unknown = workers.filter(worker => ['unknown', 'check_stale'].includes(worker.state)).length;
   const leaseFreePartial = unknown > 0 || assignmentCandidates.some(worker => worker.leased === null);
   const knownReadiness = workers.every(worker => READY_BOX_STATES.has(worker.state)
-    ? worker.leased !== null : !['running', 'unknown'].includes(worker.state));
+    ? worker.leased !== null : !['running', 'unknown', 'check_stale'].includes(worker.state));
   return {
     up: controller.snapshot ? up.length : null,
     leaseFree: knownSum(assignmentCandidates.map(worker => worker.leased === null ? null : Number(worker.leased === 0)))
