@@ -149,3 +149,40 @@ class Studio(unittest.TestCase):
             status.write_text(json.dumps({"observed_at": 45, "checks": {"macos_base": True}}))
             services.add_worker_checks(snapshot)
             self.assertTrue(workers[1]["local_check"]["passed"])
+
+    def test_resource_profiles_match_the_local_controller_and_only_publish_limits(self):
+        db = self.database_fixture()
+        db.executescript("""
+            alter table config add column id integer default 1;
+            create table controller_state(key, value);
+            insert into controller_state values('observer.id.v1', x'ab');
+            update config set toml='[aws]
+profile = "private"
+[[aws.instances]]
+instance_id = "i-1"
+[[aws.instances]]
+instance_id = "i-2"
+slot_resources = { cpus = 6, memory_mib = 12288 }';
+        """)
+        identity, resources = services.instance_resources(self.database)
+        self.assertEqual(identity, 'ab')
+        self.assertEqual(resources["ec2-i-1"], {"mode": "shared"})
+        self.assertEqual(resources["ec2-i-2"], {"mode": "limited", "cpu": 6, "memory_mib": 12288})
+        self.assertNotIn("private", json.dumps(resources))
+        worker = {"id": "ec2-i-1", "provider": "aws"}
+        with patch.object(services, "ROOT", self.root):
+            (self.root / "health.json").write_text(json.dumps(dict(
+                controller_id=identity, resources=resources, checks={}, observed_at=int(services.time.time()))))
+            services.add_worker_checks({"controller_id": "cd", "workers": [worker]})
+            self.assertNotIn("slot_profile", worker)
+            services.add_worker_checks({"controller_id": "ab", "workers": [worker]})
+            self.assertEqual(worker["slot_profile"], {"mode": "shared"})
+
+    def test_vm_resources_use_per_vm_and_shared_units(self):
+        with patch.object(services.subprocess, "check_output",
+                          return_value=b'{"name":"buildpool","cpus":12,"memory":25769803776}'):
+            self.assertEqual(services.vm_resources("linux_engine"),
+                             {"mode": "shared", "cpu": 12, "memory_mib": 24576})
+        with patch.object(services.subprocess, "check_output", return_value=b'{"CPU":6,"Memory":16384}'):
+            self.assertEqual(services.vm_resources("macos_base"),
+                             {"mode": "vm", "cpu": 6, "memory_mib": 16384})

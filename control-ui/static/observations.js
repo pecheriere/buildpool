@@ -77,6 +77,34 @@ export function workerStatus(worker) {
   return worker.leased > 0 ? 'busy' : 'standby';
 }
 
+// Published defaults, not measured capacity or per-slot quotas.
+// https://aws.amazon.com/ec2/instance-types/c7i/
+const c7iDefaults = new Map([
+  ['c7i.large', 2], ['c7i.xlarge', 4], ['c7i.2xlarge', 8], ['c7i.4xlarge', 16],
+  ['c7i.8xlarge', 32], ['c7i.12xlarge', 48], ['c7i.16xlarge', 64],
+  ['c7i.24xlarge', 96], ['c7i.48xlarge', 192],
+]);
+
+function slotResources(info, metric) {
+  const profile = info?.slot_profile;
+  const aws = info?.provider === 'aws';
+  const defaults = aws && c7iDefaults.get(metric?.instance_type);
+  const host = defaults ? {cpu: defaults, memory: defaults * 2048} : null;
+  if (aws && metric?.lifecycle && Object.hasOwn(metric, 'vcpu_per_slot') && Object.hasOwn(metric, 'memory_mib_per_slot')) {
+    const cpu = int(metric.vcpu_per_slot);
+    const memory = int(metric.memory_mib_per_slot);
+    if (cpu && memory) return {mode: 'limited', cpu, memory, host};
+    if (metric.vcpu_per_slot === null && metric.memory_mib_per_slot === null) return {mode: 'shared', host};
+    return {mode: 'unknown', host};
+  }
+  const cpu = int(profile?.cpu);
+  const memory = int(profile?.memory_mib);
+  if (cpu && memory && ['vm', 'limited', 'shared'].includes(profile.mode)) {
+    return {mode: profile.mode, cpu, memory, host};
+  }
+  return {mode: profile?.mode === 'shared' ? 'shared' : 'unknown', host};
+}
+
 export function workerModels(controller) {
   const known = new Map();
   for (const worker of records(controller.snapshot?.workers)) {
@@ -97,6 +125,7 @@ export function workerModels(controller) {
       provider: info?.provider || metric?.provider,
       platform: info?.platform || metric?.platform,
       present: Boolean(info),
+      resources: slotResources(info, metric),
       localCheck: info?.local_check,
       state: info ? inventoryState(info, controller) : metric?.state || metric?.lifecycle || 'unknown',
       telemetryLifecycle: metric?.lifecycle,

@@ -125,3 +125,9 @@ from the macOS base image. The console lists on-demand macOS slots
 separately from running capacity. The console marks checks stale after ten
 minutes or when the controller goes stale. Worker details show the last
 check time. The console never receives local diagnostic text.
+
+The Studio health agent reads the dedicated Colima profile and Tart base
+sizes after successful probes. It also reads the active configuration
+through a read-only SQLite connection for standalone EC2 workers on
+older controllers. Only numeric resource profiles are returned for
+matching workers. Dynamic EC2 fleet limits come from observer telemetry.

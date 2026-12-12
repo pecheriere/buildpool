@@ -89,3 +89,13 @@ opens SQLite read-only, verifies the observer ID, and looks up only numeric
 timings and flags plus fixed operation categories for the returned job IDs and
 submission timestamps. Once the observer supplies attempts,
 the gateway skips SQLite and the setting can be removed.
+
+### Worker resources
+
+The Workers list and details distinguish shared VM capacity, one VM per
+slot, and explicit CPU and memory limits per Dagger engine. Shared slots
+compete for resources. Dividing host capacity by the slot count does not
+give an enforced limit. When available, the console shows published
+[C7i instance defaults](https://aws.amazon.com/ec2/instance-types/c7i/)
+separately from configured limits. Defaults may differ from a particular
+machine's CPU options. Missing measurements remain unavailable.

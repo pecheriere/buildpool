@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.request
 from contextlib import closing
 
@@ -59,6 +60,53 @@ WORKER_CHECKS = {
 }
 
 
+def slot_profile(mode, cpu, memory_mib):
+    if mode == "shared" and cpu is None and memory_mib is None:
+        return {"mode": mode}
+    if (mode in ("shared", "vm", "limited") and type(cpu) is int and cpu > 0
+            and type(memory_mib) is int and memory_mib > 0):
+        return {"mode": mode, "cpu": cpu, "memory_mib": memory_mib}
+    return None
+
+
+def vm_resources(kind):
+    if kind == "linux_engine":
+        output = subprocess.check_output(
+            ["/opt/homebrew/bin/colima", "list", "--json"], timeout=10,
+            env=dict(os.environ, COLIMA_HOME="/Volumes/Containers/colima",
+                     PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+        )
+        for line in output.splitlines():
+            profile = json.loads(line)
+            if profile["name"] == "buildpool":
+                return slot_profile("shared", profile["cpus"], profile["memory"] // 1048576)
+    elif kind == "macos_base":
+        output = subprocess.check_output(
+            ["/opt/homebrew/bin/tart", "get", "buildpool-golden-gate", "--format", "json"],
+            timeout=15, env=dict(os.environ, TART_HOME="/Volumes/Containers/buildpool-tart"),
+        )
+        profile = json.loads(output)
+        return slot_profile("vm", profile["CPU"], profile["Memory"])
+    return None
+
+
+def instance_resources(database):
+    # Older observers omit slot limits. Only standalone instances have an
+    # exact ID here. Never guess a fleet member's profile from its size.
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        identity, config = db.execute(
+            "SELECT lower(hex(value)), toml FROM controller_state CROSS JOIN config "
+            "WHERE key='observer.id.v1' AND config.id=1"
+        ).fetchone()
+    profiles = {}
+    for item in tomllib.loads(config).get("aws", {}).get("instances", []):
+        limits = item.get("slot_resources")
+        profile = (slot_profile("limited", limits.get("cpus"), limits.get("memory_mib"))
+                   if limits is not None else slot_profile("shared", None, None))
+        profiles["ec2-" + item["instance_id"]] = profile
+    return identity, profiles
+
+
 def add_worker_checks(snapshot):
     try:
         report = json.loads((ROOT / "health.json").read_text())
@@ -69,11 +117,22 @@ def add_worker_checks(snapshot):
     checks = report.get("checks")
     if not isinstance(checks, dict):
         return
+    resources = report.get("resources", {})
     for worker in snapshot["workers"]:
-        if not isinstance(worker, dict) or worker.get("provider") != "mac" or worker.get("state") != "unknown":
+        if not isinstance(worker, dict) or not isinstance(worker.get("id"), str):
             continue
-        key = WORKER_CHECKS.get((worker.get("id"), worker.get("platform")))
-        if key and type(checks.get(key)) is bool:
+        key = WORKER_CHECKS.get((worker["id"], worker.get("platform"))) if worker.get("provider") == "mac" else None
+        resource_key = key
+        if (worker.get("provider") == "aws" and report.get("controller_id")
+                and report["controller_id"] == snapshot.get("controller_id")):
+            resource_key = worker["id"]
+        if resource_key and isinstance(resources, dict) and 0 <= time.time() - report["observed_at"] <= 600:
+            spec = resources.get(resource_key)
+            if isinstance(spec, dict):
+                profile = slot_profile(spec.get("mode"), spec.get("cpu"), spec.get("memory_mib"))
+                if profile:
+                    worker["slot_profile"] = profile
+        if key and worker.get("state") == "unknown" and type(checks.get(key)) is bool:
             worker["local_check"] = dict(kind=key, passed=checks[key], observed_ms=report["observed_at"] * 1000)
 
 
@@ -140,7 +199,20 @@ def health():
     status = ROOT / "health.json"
     previous = json.loads(status.read_text())["errors"] if status.exists() else {}
     results = {name: name not in errors for name in checks}
-    report = json.dumps(dict(observed_at=int(time.time()), checks=results, errors=errors))
+    # Resource discovery is optional and must not change a probe result.
+    identity, resources = None, {}
+    try:
+        identity, resources = instance_resources(DB)
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+        pass
+    for kind in WORKER_CHECKS.values():
+        if results.get(kind):
+            try:
+                resources[kind] = vm_resources(kind)
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
+                pass
+    report = json.dumps(dict(observed_at=int(time.time()), checks=results, errors=errors,
+                             resources=resources, controller_id=identity))
     tmp = status.with_suffix(".tmp")
     tmp.write_text(report)
     tmp.replace(status)

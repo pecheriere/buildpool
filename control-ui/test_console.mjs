@@ -245,3 +245,26 @@ test('a source mirror or fast command does not establish a command replay hit', 
   assert.equal(replayStatus({source_file_cache: true, execution_request_ms: 1}), 'Hit or miss unreported');
   assert.equal(replayStatus({forced_execution: true}), 'Bypassed · forced run');
 });
+
+test('worker limits distinguish shared VM resources, per-job VMs and EC2 quotas', () => {
+  const workers = [
+    {id: 'linux', provider: 'mac', slots: 3, slot_profile: {mode: 'shared', cpu: 12, memory_mib: 24576}},
+    {id: 'macos', provider: 'mac', slots: 2, slot_profile: {mode: 'vm', cpu: 6, memory_mib: 16384}},
+    {id: 'limited', provider: 'aws', slots: 4},
+    {id: 'shared', provider: 'aws', slots: 6},
+    {id: 'older', provider: 'aws', slots: 2},
+  ];
+  const telemetry = {workers: [
+    {worker: 'limited', lifecycle: 'running', vcpu_per_slot: 6, memory_mib_per_slot: 12288},
+    {worker: 'shared', lifecycle: 'stopped', vcpu_per_slot: null, memory_mib_per_slot: null, instance_type: 'c7i.8xlarge'},
+    {worker: 'older', lifecycle: 'running', instance_type: 'c7i.2xlarge'},
+  ]};
+  const rows = workerModels(controller('Studio', 'live', 'id', {workers}, telemetry));
+  assert.deepEqual(rows.map(w => w.resources.mode), ['shared', 'vm', 'limited', 'shared', 'unknown']);
+  assert.equal(rows[0].resources.cpu, 12);
+  assert.equal(rows[1].resources.memory, 16384);
+  assert.equal(rows[2].resources.memory, 12288);
+  assert.equal(rows[3].resources.host.cpu, 32);
+  assert.equal(rows[3].resources.cpu, undefined);
+  assert.equal(rows[4].resources.host.memory, 16384);
+});
