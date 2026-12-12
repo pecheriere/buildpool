@@ -72,11 +72,13 @@ class StorageTransferTest(unittest.TestCase):
         code, size = self.fetch(first, staged_first)
         self.assertEqual(code, 0)
         self.assertEqual((size["hits"], size["misses"]), (0, 2))
+        self.assertEqual(size["reused_bytes"], 0)
         self.remove_source()
         self.requests.clear()
         code, size = self.fetch(second, staged_second)
         self.assertEqual(code, 0)
         self.assertEqual((size["hits"], size["misses"]), (1, 1))
+        self.assertEqual(size["reused_bytes"], len(b"unchanged bytes\n"))
         self.assertEqual(self.requests, [
             str(staged_second / "trees.pack"),
             str(staged_second / "blobs" / self.git("rev-parse", "HEAD:value")),

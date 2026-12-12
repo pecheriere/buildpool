@@ -65,6 +65,19 @@ struct RecentJob {
     started_ms: Option<i64>,
     finished_ms: Option<i64>,
     worker: Option<String>,
+    operation: Option<String>,
+    attempts: Vec<ObservedAttempt>,
+}
+
+// Keep the observer independent of the full submission, event and attempt payloads.
+#[derive(Serialize)]
+struct ObservedAttempt {
+    number: u16,
+    worker: Option<String>,
+    platform: String,
+    outcome: crate::Outcome,
+    finished_ms: u64,
+    timing: crate::Timing,
 }
 
 #[derive(Serialize)]
@@ -227,9 +240,45 @@ fn recent_jobs(conn: &Connection, from_ms: i64, to_ms: i64) -> Result<Vec<Recent
          SELECT * FROM completed UNION ALL SELECT * FROM open
          ORDER BY activity_ms DESC, id DESC LIMIT ?3",
     )?;
+    // Only recognize fixed labels. Never return submitted paths, scripts or arguments.
+    let mut operation = conn.prepare(
+        "SELECT CASE WHEN json_valid(spec) THEN
+            CASE json_extract(spec, '$.job.argv[0]')
+                WHEN 'cargo' THEN CASE json_extract(spec, '$.job.argv[1]')
+                    WHEN 'build' THEN 'Cargo build' WHEN 'test' THEN 'Cargo test'
+                    WHEN 'clippy' THEN 'Clippy' WHEN 'check' THEN 'Cargo check'
+                    ELSE 'Cargo' END
+                WHEN 'sh' THEN 'Shell' WHEN 'bash' THEN 'Shell'
+                WHEN 'make' THEN 'Make' WHEN 'xcodebuild' THEN 'Xcode'
+                WHEN 'npm' THEN 'npm' WHEN 'go' THEN 'Go'
+            END END FROM jobs WHERE id = ?1",
+    )?;
+    // Bound both the history read and the observer response for high retry counts.
+    let mut history = conn
+        .prepare("SELECT record FROM attempts WHERE job_id = ?1 ORDER BY number DESC LIMIT 16")?;
     let rows = statement.query_map(params![from_ms, to_ms, RECENT_LIMIT], |row| {
+        let id: i64 = row.get(0)?;
+        let mut attempts = Vec::new();
+        let mut records = history.query([id])?;
+        while let Some(record) = records.next()? {
+            let raw: String = record.get(0)?;
+            // A legacy record with an incompatible shape must not hide fleet health.
+            if let Ok(attempt) = serde_json::from_str::<crate::Attempt>(&raw) {
+                attempts.push(ObservedAttempt {
+                    number: attempt.attempt,
+                    worker: attempt.worker,
+                    platform: attempt.platform,
+                    outcome: attempt.outcome,
+                    finished_ms: attempt.finished_ms,
+                    timing: attempt.timing,
+                });
+            }
+        }
+        attempts.reverse();
         Ok(RecentJob {
-            id: row.get(0)?,
+            id,
+            operation: operation.query_row([id], |row| row.get(0))?,
+            attempts,
             status: row.get(1)?,
             submitted_ms: row.get(2)?,
             started_ms: row.get(3)?,
