@@ -43,6 +43,9 @@ impl Pool {
                 target: None,
             })
             .filter(|candidate| matches_request(candidate, request, spot_first))
+            .filter(|candidate| candidate.worker.platform != "darwin/arm64"
+                || matches!(&job.container, crate::ContainerSource::Image(image)
+                    if candidate.worker.engine.as_deref().and_then(|e| e.strip_prefix("tart://")) == Some(image.as_str())))
             .collect();
         let managed = self
             .config
@@ -259,6 +262,22 @@ impl Pool {
         (job_timeout, storage): (Duration, bool),
     ) -> Result<Connected> {
         let start = Instant::now();
+        if slot.worker.platform == "darwin/arm64" {
+            ensure!(
+                target.is_none() && !storage,
+                "Tart requires a local submission"
+            );
+            super::tart::ready(&slot.worker).await?;
+            return Ok(Connected {
+                session: None,
+                _tunnel: None,
+                slot,
+                target,
+                connection_ms: milliseconds(start.elapsed()),
+                dagger_session_ms: None,
+                network_checks_ms: None,
+            });
+        }
         let readiness = self
             .readiness
             .as_ref()
@@ -335,13 +354,13 @@ impl Pool {
         .await
         .context("worker network admission timed out")??;
         Ok(Connected {
-            session,
+            session: Some(session),
             _tunnel: tunnel,
             slot,
             target,
             connection_ms: milliseconds(start.elapsed()),
-            dagger_session_ms,
-            network_checks_ms: milliseconds(checks_start.elapsed()),
+            dagger_session_ms: Some(dagger_session_ms),
+            network_checks_ms: Some(milliseconds(checks_start.elapsed())),
         })
     }
 }

@@ -8,7 +8,7 @@ const MAX_IGNORE_BYTES: u64 = 64 * 1024;
 
 /// Only stage trees whose filters can also be applied before copying. More
 /// expressive Git rules or Dagger globs go through the ordinary Dagger import.
-pub(super) fn rules(source: &Path, excludes: &[String]) -> Result<Option<Vec<String>>> {
+pub(crate) fn rules(source: &Path, excludes: &[String]) -> Result<Option<Vec<String>>> {
     if !source.join(".git").exists()
         && source
             .ancestors()

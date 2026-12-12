@@ -1,4 +1,4 @@
-mod filters;
+pub(crate) mod filters;
 
 use anyhow::{Context, Result};
 use std::{

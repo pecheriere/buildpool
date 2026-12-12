@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+export BUILDPOOL_SERVER=http://127.0.0.1:7347
+BUILDPOOL_API_TOKEN=$(/usr/bin/security find-generic-password -s dev.buildpool.api-token -a "$(id -un)" -w)
+export BUILDPOOL_API_TOKEN
+exec "$HOME/.local/bin/buildpool" "$@"
