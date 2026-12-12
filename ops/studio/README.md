@@ -118,9 +118,10 @@ cache reuse and cancellation, and exports the version report.
 ### Studio worker status
 
 When provider inventory has no lifecycle for the forwarded Linux socket or
-Tart, the installed console uses the five-minute Studio checks. Running
-means the Linux engine probe passed. Base present means the macOS template
-exists. Its slots are provisioned on demand, so the console lists them
+Tart, the installed console uses the five-minute Studio checks. After a
+successful check, both workers show Standby with no leases and Busy with
+one or more leases. Worker details distinguish the persistent Linux engine
+from the macOS base image. The console lists on-demand macOS slots
 separately from running capacity. The console marks checks stale after ten
 minutes or when the controller goes stale. Worker details show the last
 check time. The console never receives local diagnostic text.

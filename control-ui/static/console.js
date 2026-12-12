@@ -2,7 +2,7 @@ import {breakdown, bytes, cacheStats, connectionParts, duration, mean, phases, r
 import {drawJobChart, drawMetricChart, stopObserving} from './charts.js';
 import {
   awsCost, capacity, controllerModels, currentReading, currentWorkerRate, int,
-  jobOutcomes, knownSum, localDay, readingWindow, records, selectedControllers, workerModels,
+  jobOutcomes, knownSum, localDay, readingWindow, records, selectedControllers, workerModels, workerStatus,
 } from './observations.js';
 
 const byId = id => document.getElementById(id);
@@ -20,7 +20,7 @@ const jobDate = new Intl.DateTimeFormat(undefined, {
 });
 const timeOfDay = new Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit'});
 const states = {
-  base_present: 'Base present', check_stale: 'Check stale', check_failed: 'Check failed',
+  standby: 'Standby', check_stale: 'Check stale', check_failed: 'Check failed',
   connecting: 'Connecting', live: 'Live', stale: 'Stale', unavailable: 'Unavailable', unknown: 'Unknown',
   ready: 'Ready', busy: 'Busy', idle: 'Idle', running: 'Running', starting: 'Starting', stopping: 'Stopping',
   stopped: 'Stopped', draining: 'Draining', retiring: 'Retiring', paused: 'Paused', offline: 'Offline',
@@ -558,17 +558,20 @@ function renderWorkerDetail(worker) {
     content.replaceChildren(node('p', 'empty', 'No worker selected.'));
     return;
   }
-  const state = statusTag(worker.state);
+  const state = statusTag(workerStatus(worker));
   const dimensions = [['State', state], ['Leased slots', worker.leased === null ? '—' : `${worker.leased} / ${slotLabel}`],
-    ['Machine type', worker.instanceType || worker.platform || '—'], ['Placement', [worker.zone, worker.market].filter(Boolean).join(' · ') || '—']];
+    ['Machine type', worker.instanceType || worker.platform || '—'],
+    worker.localCheck ? ['Execution', worker.localCheck.kind === 'macos_base' ? 'On-demand Tart VM' : 'Persistent Linux VM']
+      : ['Placement', [worker.zone, worker.market].filter(Boolean).join(' · ') || '—']];
   const readings = [buildReading(worker, 'CPU utilization', worker.cpu), buildReading(worker, 'Memory utilization', worker.memory)];
   const diagnostics = [];
   if (worker.localCheck) {
     const check = worker.localCheck;
-    const name = check.kind === 'macos_base' ? 'Tart base image' : 'Linux engine';
+    const name = check.kind === 'macos_base' ? 'Tart base image' : 'Dagger engine';
     const result = check.passed ? 'passed' : 'failed';
-    diagnostics.push(node('p', 'panel-note', `${name} check ${result} · ${age(check.observed_ms) ?? 'time unavailable'}` +
-      (check.kind === 'macos_base' ? '. macOS VMs start on demand.' : '.')));
+    const model = check.kind === 'macos_base' ? 'Each job gets a fresh VM from the base image.'
+      : 'The engine stays running between jobs.';
+    diagnostics.push(node('p', 'panel-note', `${name} check ${result} · ${age(check.observed_ms) ?? 'time unavailable'}. ${model}`));
   }
   if (worker.controller.status !== 'live') diagnostics.push(node('p', 'panel-note', 'Last known worker observation.'));
   if (worker.controller.telemetry_error) diagnostics.push(node('p', 'panel-note', 'This controller could not collect telemetry.'));
@@ -592,11 +595,12 @@ function workerRow(worker, preview = false) {
   const meta = [preview && view.controllers.length > 1 && worker.controller.label, worker.instanceType, worker.platform].filter(Boolean).join(' · ');
   const description = node('span', '', node('strong', '', worker.name), meta ? node('small', '', meta) : null);
   const slots = worker.leased === null ? '—' : worker.slots === null ? String(worker.leased) : `${worker.leased} / ${worker.slots}`;
-  const button = node('button', 'worker-row', description, statusTag(worker.state), slotMeter(worker));
+  const badge = statusTag(workerStatus(worker));
+  const button = node('button', 'worker-row', description, badge, slotMeter(worker));
   if (!preview) button.dataset.worker = worker.key;
   button.type = 'button';
   if (!preview) button.setAttribute('aria-pressed', String(worker.key === view.workerKey));
-  button.setAttribute('aria-label', `${worker.name}, ${statusTag(worker.state).textContent}, ${slots} leased slots`);
+  button.setAttribute('aria-label', `${worker.name}, ${badge.textContent}, ${slots} leased slots`);
   button.addEventListener('click', () => {
     view.workerKey = worker.key;
     if (preview) {
