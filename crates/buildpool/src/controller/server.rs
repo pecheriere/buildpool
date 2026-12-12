@@ -157,6 +157,7 @@ pub async fn serve_with_observer(
         shutdown: CancellationToken::new(),
         active: Mutex::new(HashMap::new()),
     });
+    state.pool.read().await.start_readiness();
     let router = router(state.clone());
 
     let signal = tokio::spawn({
@@ -451,6 +452,7 @@ async fn put_config(
             )
         })?;
     *pool = Arc::new(replacement);
+    pool.start_readiness();
     Ok(Json(updated))
 }
 

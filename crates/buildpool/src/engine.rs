@@ -22,8 +22,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod admission;
+mod readiness;
 
 pub struct Pool {
+    readiness: Option<readiness::Readiness>,
     config: Config,
     egress: Option<Egress>,
     slots: Slots,
@@ -48,6 +50,7 @@ impl Pool {
         config.validate()?;
         Ok(Self {
             config,
+            readiness: None,
             egress: None,
             slots: Slots::open(state)?,
             source_files: None,
@@ -96,6 +99,7 @@ impl Pool {
             None
         };
         Ok(Self {
+            readiness: readiness::Readiness::load(&config.pool, workspace_root)?,
             config: config.pool,
             egress,
             slots: Slots::Sqlite(database),
