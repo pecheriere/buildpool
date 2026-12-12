@@ -150,6 +150,7 @@ def trim_cache():
 
 def materialize_blobs(store, files, credentials):
     trim_cache()
+    reused = 0
     missing = []
     size = 0
     for oid, length in blob_sizes(store, files):
@@ -159,6 +160,8 @@ def materialize_blobs(store, files, credentials):
             size += files[oid] * length
             cached = CACHE / oid[:2] / oid[2:]
             if cached.exists():
+                # Each distinct object would otherwise need one raw blob fetch.
+                reused += length
                 os.utime(cached)
     if size > MAX_TREE:
         raise ValueError("source tree exceeds the limit")
@@ -179,7 +182,7 @@ def materialize_blobs(store, files, credentials):
                 size += files[oid] * length
             if size > MAX_TREE:
                 raise ValueError("source tree exceeds the limit")
-    return downloaded, len(files) - len(missing), len(missing)
+    return downloaded, len(files) - len(missing), len(missing), reused
 
 
 def checkout(pack, revision, store, credentials, stats):
@@ -193,7 +196,7 @@ def checkout(pack, revision, store, credentials, stats):
     # Bound expanded bytes before checkout and keep checkout semantics for
     # paths with export-ignore attributes.
     files = tree_entries(store, revision)
-    downloaded, hits, misses = materialize_blobs(store, files, credentials)
+    downloaded, hits, misses, reused = materialize_blobs(store, files, credentials)
     SOURCE.mkdir(parents=True)
     git(store, "--work-tree", SOURCE, "read-tree", revision, alternates=True)
     git(store, "--work-tree", SOURCE, "checkout-index", "--all", alternates=True)
@@ -204,7 +207,7 @@ def checkout(pack, revision, store, credentials, stats):
                 return 14
     if credentials is not None:
         trim_cache()
-        stats.update(bytes=stats["bytes"] + downloaded, hits=hits, misses=misses)
+        stats.update(bytes=stats["bytes"] + downloaded, hits=hits, misses=misses, reused_bytes=reused)
     return 0
 
 

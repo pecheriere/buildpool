@@ -50,6 +50,7 @@ struct Download {
     bytes: u64,
     hits: Option<u64>,
     misses: Option<u64>,
+    reused_bytes: Option<u64>,
 }
 
 impl Session {
@@ -125,6 +126,7 @@ impl Session {
         timing.source_downloaded_bytes = Some(stats.bytes);
         timing.source_blob_hits = stats.hits;
         timing.source_blob_misses = stats.misses;
+        timing.source_blob_reused_bytes = stats.reused_bytes;
         let id: String = self
             .query_variables(
                 "query($result: ContainerID!) { loadContainerFromID(id: $result) { directory(path: \"/transfer/workspace\") { id } } }",

@@ -133,6 +133,17 @@ async fn snapshot_counts_completed_jobs_by_utc_hour_and_redacts_command_details(
                     params![status, submitted_ms, finished_ms],
                 )?;
             }
+            connection.execute(
+                "UPDATE jobs SET spec = ?1 WHERE id = 2",
+                [r#"{"job":{"argv":["cargo","test","private-data"]}}"#],
+            )?;
+            connection.execute(
+                "INSERT INTO attempts(job_id,number,record) VALUES (2,1,?1)",
+                [r#"{"job":"private-data","attempt":1,"submitted_ms":1,
+                    "finished_ms":3599999,"platform":"linux/amd64","outcome":"passed",
+                    "timing":{"queue_ms":10,"source_blob_hits":3,"source_blob_reused_bytes":256,
+                    "forced_execution":false,"total_ms":500}}"#],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -164,10 +175,16 @@ async fn snapshot_counts_completed_jobs_by_utc_hour_and_redacts_command_details(
     );
     let recent = jobs["recent"].as_array().unwrap();
     assert_eq!(recent.len(), 8);
+    let job = recent.iter().find(|job| job["id"] == 2).unwrap();
+    assert_eq!(job["operation"], "Cargo test");
+    let timing = &job["attempts"][0]["timing"];
+    assert_eq!(timing["source_blob_reused_bytes"], 256);
+    assert_eq!(timing["queue_ms"], 10);
+    assert_eq!(timing["connection_ms"], Value::Null);
     assert_eq!(
         recent.first().unwrap(),
         &json!({"id": 5, "status": "interrupted", "submitted_ms": 2, "started_ms": null,
-                "finished_ms": 10_800_000, "worker": "engine"})
+                "finished_ms": 10_800_000, "worker": "engine", "attempts": [], "operation": null})
     );
 }
 

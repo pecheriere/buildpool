@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import sqlite3
 import threading
 import unittest
 from urllib.error import HTTPError
@@ -18,6 +19,7 @@ from serve import (
     Observer,
     configuration,
     fetch,
+    local_attempts,
     requested_window,
     valid_view,
 )
@@ -36,6 +38,46 @@ def serving(server):
 
 
 class GatewayTests(unittest.TestCase):
+    def test_optional_local_history_is_identity_bound_and_numeric_only(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        database = root / "controller.sqlite"
+        config = root / "control.toml"
+        config.write_text(f"""[[controllers]]
+label="Local"
+url="https://other.example"
+token_env="TOKEN"
+local_history="{database}"
+""")
+        with self.assertRaises(ValueError):
+            configuration(config, {"TOKEN": "secret"})
+        job = {"id": 1, "submitted_ms": 10}
+        snapshot = {"jobs": {"recent": [job]}, "controller_id": "ab", "observed_at_ms": 100}
+        local_attempts(database, snapshot)
+        self.assertFalse(database.exists())
+        db = sqlite3.connect(database)
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE controller_state(key, value);
+            INSERT INTO controller_state VALUES ('observer.id.v1', x'cd');
+            CREATE TABLE jobs(id INTEGER PRIMARY KEY, submitted_ms, spec);
+            INSERT INTO jobs VALUES (1, 10, '{"job":{"argv":["cargo","test","secret"]}}');
+            CREATE TABLE attempts(job_id, number, finished_ms, record);
+            INSERT INTO attempts VALUES (1, 1, 98,
+                '{"private":"secret","timing":{"queue_ms":0,"export_ms":"secret","source_file_cache":true}}');
+            INSERT INTO attempts VALUES (1, 2, 110, '{"timing":{"queue_ms":99}}');
+        """)
+        local_attempts(database, snapshot)
+        self.assertNotIn("attempts", job)
+        snapshot["controller_id"] = "cd"
+        local_attempts(database, snapshot)
+        self.assertEqual(job["attempts"], [{"number": 1, "timing": {"queue_ms": 0, "source_file_cache": True}}])
+        self.assertEqual(job["operation"], "Cargo test")
+        self.assertNotIn("secret", json.dumps(snapshot))
+        job["attempts"] = []
+        local_attempts(database, snapshot)
+        self.assertEqual(job["attempts"], [])
+
+
     def test_saved_controller_view_survives_one_connection_failing(self):
         controllers = [Controller("Builds", "http://127.0.0.1:6000", "build-test"), Controller("CI", "https://ci.example.ts.net", "ci-test")]
         tick = 1

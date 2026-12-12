@@ -1,3 +1,4 @@
+import {breakdown, bytes, cacheStats, duration, mean, phases, recentJobs} from './jobs.js';
 import {drawJobChart, drawMetricChart, stopObserving} from './charts.js';
 import {
   awsCost, capacity, controllerModels, currentReading, currentWorkerRate, int,
@@ -24,7 +25,7 @@ const states = {
 };
 
 const view = {
-  controllers: [], controllerIndex: null, workerKey: null, page: 'overview',
+  controllers: [], controllerIndex: null, workerKey: null, jobKey: null, operation: '', cursors: new Map(), page: 'overview',
   day: localDay(), loading: true, refreshing: false, requestFailed: false, timer: undefined,
 };
 
@@ -241,26 +242,238 @@ function dataTable(columns, values) {
   return wrapper;
 }
 
-function renderRecent(selection) {
-  const jobs = [];
-  for (const controller of selection.included) {
-    for (const job of records(controller.snapshot?.jobs?.recent)) jobs.push({job, label: controller.label});
+function banner(tag, headline, subtitle, link = null) {
+  label('pool-tag', tag);
+  label('pool-head', headline);
+  label('pool-sub', subtitle);
+  const action = byId('pool-link');
+  action.hidden = !link;
+  if (link) {
+    action.href = link[0];
+    action.textContent = link[1];
   }
-  const activity = job => int(job.finished_ms) ?? int(job.started_ms) ?? int(job.submitted_ms);
-  jobs.sort((a, b) => (activity(b.job) ?? 0) - (activity(a.job) ?? 0));
-  const recent = jobs.slice(0, 30);
-  label('recent-job-coverage', recent.length ? `${recent.length} latest` : '');
-  const list = recent.map(({job, label: controllerLabel}) => {
-    const at = activity(job);
-    return node('li', '',
-      node('strong', 'mono', `#${int(job.id) ?? '?'}`),
-      node('span', '', controllerLabel),
-      statusTag(job.status),
-      node('span', 'job-worker mono', typeof job.worker === 'string' ? job.worker : '—'),
-      node('span', 'job-time', at === null ? '—' : age(at) || time.format(at)),
-    );
+}
+
+function slotMeter(worker) {
+  const {slots, leased} = worker;
+  const text = leased === null ? '—' : slots === null ? String(leased) : `${leased} / ${slots}`;
+  const meter = node('span', 'slots');
+  if (slots && leased !== null && slots <= 16) {
+    for (let i = 0; i < slots; i++) meter.append(node('i', i < leased ? 'leased' : ''));
+  }
+  return node('span', 'slot-count', meter, text);
+}
+
+function renderPool(selection) {
+  const count = field => knownSum(selection.included.map(c => int(c.snapshot.queue?.[field])));
+  const running = count('running');
+  const queued = count('queued');
+  const workers = selection.included.flatMap(workerModels).filter(w => w.present)
+    .sort((a, b) => b.leased - a.leased || a.name.localeCompare(b.name));
+  const total = knownSum(selection.included.map(c => capacity(c).upSlots));
+  const rate = formatUsd(awsCost(selection.included, view.day).rate, true);
+  const busy = running === null ? 'Waiting for data' : running === 0 ? 'Pool at rest' :
+    `${running} ${running === 1 ? 'job' : 'jobs'} in the pool`;
+  const scheduling = count('scheduling');
+  banner('Build activity', busy, [`${queued ?? '—'} queued`, scheduling && `${scheduling} scheduling`,
+    `${total ?? '—'} slots on up workers`, rate !== '—' && `EC2 est. ${rate}/hr`].filter(Boolean).join(' · '),
+    ['#jobs', 'Explore jobs →']);
+  const preview = workers.slice(0, 4).map(worker => workerRow(worker, true));
+  byId('worker-preview').replaceChildren(...(preview.length ? preview : [node('p', 'empty', 'No workers reported.')]));
+  const waiting = recentJobs(selection.included, view.day).filter(r => ['queued', 'scheduling'].includes(r.job.status));
+  const rows = waiting.slice(0, 4).map(r => {
+    const button = node('button', 'queue-row', node('span', '', node('strong', '', jobName(r)),
+      node('small', '', r.controller.label)), statusTag(r.job.status), duration(r.elapsed));
+    button.onclick = () => {
+      view.cursors.clear();
+      view.jobKey = r.key;
+      view.operation = '';
+      location.hash = 'jobs';
+    };
+    return button;
   });
-  byId('recent-jobs').replaceChildren(recent.length ? node('ul', 'recent-jobs-list', ...list) : node('p', 'empty', 'No recent jobs reported.'));
+  byId('queue-preview').replaceChildren(...(rows.length ? rows : [
+    node('p', 'queue-message', queued === 0 && scheduling === 0 ? 'Queue clear' : 'No waiting jobs in recent history'),
+    node('p', 'empty', queued === 0 && scheduling === 0 ? 'No jobs waiting for a worker.' : 'See worker capacity for controller totals.'),
+  ]));
+}
+
+function jobName(row) {
+  return [row.operation === 'Other' ? '' : row.operation, `#${int(row.job.id) ?? '?'}`].filter(Boolean).join(' ');
+}
+
+function ribbon(values) {
+  const bar = node('div', 'ribbon');
+  bar.setAttribute('aria-hidden', 'true');
+  values.forEach((value, i) => {
+    if (!value) return;
+    const part = node('span', `phase-${i}`);
+    part.style.flexGrow = String(value);
+    part.title = `${phases[i]} · ${duration(value)}`;
+    bar.append(part);
+  });
+  return bar;
+}
+
+function phaseLabels(values, samples = null) {
+  return node('dl', 'phase-labels', ...values.map((value, i) =>
+    node('div', `phase-${i}`, node('dt', '', phases[i]),
+      node('dd', '', duration(value)), samples ? node('small', '', `${samples[i]} observed`) : null)));
+}
+
+function cacheFacts(timings) {
+  const c = cacheStats(timings);
+  const count = n => timings.length === 1 ? 'Yes' : `${n} of ${timings.length} attempts`;
+  const facts = [];
+  if (c.hits !== null) {
+    facts.push(['Git blob hits', c.rate === null ? 'No lookups' : `${percent.format(c.rate)} · ${c.hits} hits / ${c.misses} misses`]);
+  }
+  if (c.reused !== null) facts.push(['Blob downloads avoided', bytes(c.reused)]);
+  if (c.downloaded !== null) facts.push(['Source downloaded', bytes(c.downloaded)]);
+  if (c.uploaded !== null) facts.push(['Source uploaded', bytes(c.uploaded)]);
+  if (c.mirrors) facts.push(['Source mirror', count(c.mirrors)]);
+  if (c.fresh) facts.push(['Forced execution', count(c.fresh)]);
+  return facts.length ? detailValues('cache-facts', facts) : null;
+}
+
+function renderMeans(rows) {
+  const complete = rows.filter(r => r.finished && r.elapsed !== null);
+  const totals = complete.map(r => r.elapsed);
+  const timings = complete.flatMap(r => r.attempts.map(a => a.timing));
+  const waits = complete.map(r => r.wait);
+  const peak = totals.length ? Math.max(...totals) : null;
+  banner(`Recent jobs · ${complete.length} finished`, totals.length ? `${duration(mean(totals))} avg per job` : 'Job activity',
+    totals.length ? `Longest ${duration(peak)} · ${duration(mean(waits))} avg first wait` : 'No finished jobs in this selection.');
+  const content = byId('phase-summary');
+  if (!timings.length) {
+    content.replaceChildren(node('p', 'empty', 'No recorded attempt timings in this selection.'));
+    return;
+  }
+  const parts = timings.map(breakdown);
+  const columns = phases.map((_, i) => parts.map(row => row[i]).filter(x => x !== null));
+  const means = columns.map(mean);
+  const cache = cacheFacts(timings);
+  content.replaceChildren(ribbon(columns.map(knownSum)), phaseLabels(means, columns.map(values => values.length)),
+    node('p', 'small-label', `${timings.length} recorded attempts · Bar shows total time share. Averages exclude missing phases.`));
+  if (cache) content.append(cache);
+}
+
+function attemptDetail(attempt) {
+  const t = attempt.timing;
+  const values = breakdown(t);
+  const title = [`Attempt ${attempt.number}`, attempt.outcome, attempt.worker, attempt.platform, duration(t.total_ms)].filter(Boolean);
+  const details = node('section', 'attempt', node('h3', '', title.join(' · ')), ribbon(values), phaseLabels(values));
+  const total = knownSum(values);
+  if (total && total === int(t.total_ms)) {
+    const slider = node('input', 'phase-cursor');
+    slider.type = 'range';
+    slider.min = 0;
+    slider.max = total;
+    slider.value = view.cursors.get(attempt.number) ?? 0;
+    slider.setAttribute('aria-label', 'Explore recorded phase durations');
+    const readout = node('output', 'phase-readout');
+    const update = () => {
+      const time = Number(slider.value);
+      let start = 0;
+      const index = values.findIndex(value => {
+        if (value && start + value > Math.min(time, total - 1)) return true;
+        start += value ?? 0;
+        return false;
+      });
+      const text = `${duration(time)} · ${phases[index]} · ${duration(values[index])} (${percent.format(values[index] / total)})`;
+      readout.textContent = text;
+      slider.setAttribute('aria-valuetext', text);
+      details.querySelectorAll('.phase-labels > div').forEach((item, i) => item.classList.toggle('highlight', i === index));
+    };
+    slider.oninput = () => {
+      view.cursors.set(attempt.number, slider.value);
+      update();
+    };
+    slider.dataset.attempt = attempt.number;
+    details.querySelector('.ribbon').after(slider, readout);
+    update();
+  }
+  const admission = [['EC2 start to ready', t.aws_start_to_ready_ms], ['Dagger session', t.dagger_session_ms],
+    ['Network checks', t.network_checks_ms]].filter(([, value]) => int(value) !== null);
+  if (admission.length) details.append(node('p', 'small-label', 'Within admission · ' +
+    admission.map(([name, value]) => `${name} ${duration(value)}`).join(' · ')));
+  const cache = cacheFacts([t]);
+  if (cache) details.append(cache);
+  return details;
+}
+
+function jobDetail(row, charts) {
+  const {attempts, job, worker, samples} = row;
+  const info = [['Submitted', job.submitted_ms], ['Started', job.started_ms], ['Finished', job.finished_ms]]
+    .filter(([, value]) => int(value) !== null).map(([key, value]) => `${key} ${new Date(value).toLocaleTimeString()}`);
+  const detail = node('div', 'job-detail', node('h3', '', 'Job timeline'), node('p', 'small-label', info.join(' · ')));
+  if (attempts.length) {
+    if (attempts[0].number > 1) detail.append(node('p', 'small-label', 'Earlier attempts unavailable.'));
+    detail.append(...attempts.map(attemptDetail));
+  } else {
+    const wait = int(row.wait);
+    const after = job.started_ms != null && wait !== null && row.elapsed !== null && row.elapsed >= wait ? row.elapsed - wait : null;
+    detail.append(ribbon([wait, null, null, null, null, null, after]),
+      node('p', 'small-label', `First wait ${duration(wait)} · After start ${duration(after)} · No recorded attempt breakdown.`));
+  }
+  if (samples.some(series => series.length)) {
+    const tracks = node('div', 'resource-tracks');
+    samples.forEach((series, i) => {
+      if (!series.length) return;
+      const chart = node('canvas', 'reading-chart');
+      chart.setAttribute('aria-hidden', 'true');
+      const key = i ? 'memory' : 'cpu';
+      const average = series.reduce((n, p) => n + p.value, 0) / series.length;
+      tracks.append(node('div', '', node('h3', '', `Worker ${i ? 'RAM' : 'CPU'} · ${percentReading(average)} avg`),
+        chart, node('small', '', `${series.length} samples · shared worker`)));
+      charts.push(() => drawMetricChart(chart, series, {from: job.started_ms, to: Math.max(job.started_ms + 1, row.end)},
+        readingWindow(worker[key], view.day).chartGap));
+    });
+    detail.append(tracks);
+  } else detail.append(node('p', 'small-label', 'No worker samples matched this run.'));
+  return detail;
+}
+
+function renderRecent(selection) {
+  const all = recentJobs(selection.included, view.day);
+  const select = byId('operation');
+  const options = [...new Set(all.map(r => r.operation))].sort();
+  if (!options.includes(view.operation)) view.operation = '';
+  select.replaceChildren(new Option('All jobs', ''), ...options.map(name => new Option(name, name)));
+  select.value = view.operation;
+  select.parentElement.hidden = options.length < 2;
+  const rows = all.filter(r => !view.operation || r.operation === view.operation);
+  renderMeans(rows);
+  const list = byId('recent-jobs');
+  for (const chart of list.querySelectorAll('canvas')) stopObserving(chart);
+  const focused = document.activeElement?.dataset.job;
+  const cursor = document.activeElement?.dataset.attempt;
+  label('recent-job-coverage', `${rows.length} shown · latest 25 per controller`);
+  const headings = ['Job', 'Status', 'Total', 'First wait', 'Execution', 'Worker CPU', 'Worker RAM'];
+  const header = node('div', 'job-grid job-head', ...headings.map(h => node('span', '', h)));
+  const charts = [];
+  const items = rows.map(row => {
+    const {job, key, samples} = row;
+    const resource = samples.map(series => series.length ? percentReading(Math.max(...series.map(p => p.value))) : '—');
+    const meta = [row.controller.label, job.worker, age(row.activity)].filter(Boolean).join(' · ');
+    const name = node('span', 'job-name', node('strong', '', jobName(row)), node('small', '', meta));
+    const values = [row.elapsed, row.wait, row.execution].map(duration).concat(resource);
+    const button = node('button', 'job-grid job-row', name, statusTag(job.status),
+      ...values.map((v, i) => node('span', 'job-value', node('small', '', headings[i + 2]), v)), node('span', 'chevron', '⌄'));
+    button.dataset.job = key;
+    const open = key === view.jobKey;
+    button.setAttribute('aria-expanded', String(open));
+    button.onclick = () => {
+      view.cursors.clear();
+      view.jobKey = open ? null : key;
+      renderRecent(selection);
+    };
+    return node('div', 'job-record', button, open ? jobDetail(row, charts) : null);
+  });
+  list.replaceChildren(...(items.length ? [header, ...items] : [node('p', 'empty', 'No recent jobs reported.')]));
+  charts.forEach(draw => draw());
+  if (cursor) [...list.querySelectorAll('input')].find(b => b.dataset.attempt === cursor)?.focus({preventScroll: true});
+  if (focused) [...list.querySelectorAll('button')].find(b => b.dataset.job === focused)?.focus({preventScroll: true});
 }
 
 function renderJobs(selection, outcomes) {
@@ -338,17 +551,21 @@ function renderWorkerDetail(worker) {
   }
 }
 
-function workerRow(worker) {
-  const meta = [worker.instanceType, worker.platform].filter(Boolean).join(' · ');
+function workerRow(worker, preview = false) {
+  const meta = [preview && view.controllers.length > 1 && worker.controller.label, worker.instanceType, worker.platform].filter(Boolean).join(' · ');
   const description = node('span', '', node('strong', '', worker.name), meta ? node('small', '', meta) : null);
   const slots = worker.leased === null ? '—' : worker.slots === null ? String(worker.leased) : `${worker.leased} / ${worker.slots}`;
-  const button = node('button', 'worker-row', description, statusTag(worker.state), node('span', 'mono', slots));
-  button.dataset.worker = worker.key;
+  const button = node('button', 'worker-row', description, statusTag(worker.state), slotMeter(worker));
+  if (!preview) button.dataset.worker = worker.key;
   button.type = 'button';
-  button.setAttribute('aria-pressed', String(worker.key === view.workerKey));
+  if (!preview) button.setAttribute('aria-pressed', String(worker.key === view.workerKey));
   button.setAttribute('aria-label', `${worker.name}, ${statusTag(worker.state).textContent}, ${slots} leased slots`);
   button.addEventListener('click', () => {
     view.workerKey = worker.key;
+    if (preview) {
+      location.hash = 'workers';
+      return;
+    }
     renderWorkers(selectedControllers(view.controllers, view.controllerIndex));
   });
   return button;
@@ -359,10 +576,14 @@ function renderWorkers(selection) {
   const workers = rows.flatMap(([, group]) => group);
   const worker = workers.find(item => item.key === view.workerKey) || workers[0];
   view.workerKey = worker?.key || null;
+  const leased = knownSum(selection.included.map(c => capacity(c).leased));
+  const slots = knownSum(selection.included.map(c => capacity(c).upSlots));
+  banner('Worker capacity', leased === null ? 'Worker inventory' : `${leased} leased slots`,
+    `${slots ?? '—'} slots on up workers · ${workers.length} workers listed`);
   const focused = document.activeElement?.dataset.worker;
   const groups = rows.map(([controller, list]) => {
     const title = node('h3', '', controller.label, statusTag(controllerState(controller)));
-    return node('section', 'worker-group', title, ...(list.length ? list.map(workerRow)
+    return node('section', 'worker-group', title, ...(list.length ? list.map(worker => workerRow(worker))
       : [node('p', 'empty', waitingForSnapshot(controller) ? 'Waiting for worker inventory.'
         : controller.status === 'live' ? 'No workers reported.' : 'Worker inventory unavailable.')]));
   });
@@ -380,6 +601,7 @@ function render() {
   const observed = view.controllers.filter(controller => controller.status === 'live').length;
   label('refresh-state', view.requestFailed ? 'Offline' : view.loading || !observed && view.controllers.some(waitingForSnapshot) ? 'Connecting' : `${observed} live`);
   if (view.page === 'overview') {
+    renderPool(selection);
     renderCapacity(selection);
     renderSpending(selection);
     renderControllers(selection);
@@ -446,9 +668,16 @@ async function refresh(manual = false) {
   }
 }
 
+byId('operation').addEventListener('change', event => {
+  view.operation = event.target.value;
+  view.jobKey = null;
+  render();
+});
 byId('controller-scope').addEventListener('change', event => {
   view.controllerIndex = event.target.value === '' ? null : Number(event.target.value);
   view.workerKey = null;
+  view.jobKey = null;
+  view.operation = '';
   render();
 });
 byId('refresh').addEventListener('click', () => refresh(true));
