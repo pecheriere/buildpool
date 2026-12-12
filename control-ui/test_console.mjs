@@ -156,3 +156,51 @@ test('uses elapsed sampling cadence for sparse and downsampled metric series', (
     maxCurrentAge: 120_000, chartGap: 360_000,
   });
 });
+
+import {breakdown, bytes, cacheStats, duration, mean, recentJobs} from './static/jobs.js';
+
+test('connection is part of admission, overlapping startup is contextual, absent measurements stay unknown', () => {
+  assert.deepEqual(breakdown({queue_ms: 350, connection_ms: 200, aws_start_to_ready_ms: 275,
+    environment_ms: 30, source_sync_ms: 90, execution_request_ms: 400, export_ms: 20, total_ms: 1000}),
+  [150, 200, 90, 30, 400, 20, 110]);
+  assert.deepEqual(breakdown({queue_ms: 20, total_ms: 20}), [20, null, null, null, null, null, 0]);
+  assert.equal(mean([null, 0, 20]), 10);
+  assert.equal(mean([null]), null);
+  assert.equal(duration(0), '0s');
+  assert.equal(duration(null), '—');
+  assert.equal(bytes(1048576), '1 MiB');
+});
+
+test('cache totals weight lookups, preserve measured zero and never infer savings from hits', () => {
+  const stats = cacheStats([{source_blob_hits: 9, source_blob_misses: 1}, {source_blob_hits: 0,
+    source_blob_misses: 10, source_downloaded_bytes: 0, source_file_cache: true}, {forced_execution: true}]);
+  assert.deepEqual(stats, {hits: 9, misses: 11, rate: .45, downloaded: 0, reused: null, uploaded: null, mirrors: 1, fresh: 1});
+  assert.equal(cacheStats([]).rate, null);
+  assert.equal(cacheStats([{source_blob_hits: 1, source_blob_misses: 0, source_blob_reused_bytes: 123}]).reused, 123);
+});
+
+test('job history matches controller, time window and worker, and keeps retries together', () => {
+  const base = {submitted_ms: now - 1000, started_ms: now - 900, finished_ms: now - 10, worker: 'box'};
+  const attempt = number => ({number, timing: {execution_request_ms: 80}});
+  const recent = [{id: 1, ...base, attempts: [attempt(1)]}, {id: 2, ...base, attempts: [attempt(1), attempt(2)]},
+    {id: 3, status: 'queued', submitted_ms: now - 5}, {id: 4, ...base}];
+  const jobs = {from_ms: day.from, to_ms: day.to, recent};
+  const cpu = {points: [0, 11, 950].map(ms => ({at_ms: now - ms, value: 15}))};
+  const sources = controllerModels({controllers: [
+    controller('Builds', 'live', 'a', {jobs}, {workers: [{worker: 'box', cpu}]}),
+    controller('CI', 'live', 'b', {jobs: {...jobs, recent: [recent[0]]}}),
+    controller('Yesterday', 'live', 'c', {jobs: {...jobs, from_ms: 0}}),
+  ]});
+  const rows = recentJobs(sources, day);
+  assert.equal(rows.length, 5);
+  assert.equal(new Set(rows.map(r => r.key)).size, 5);
+  assert.equal(rows[0].wait, 5);
+  const retry = rows.find(r => r.job.id === 2);
+  assert.equal(retry.execution, 160);
+  assert.deepEqual(retry.samples, [[], []]);
+  const single = rows.filter(r => r.job.id === 1);
+  assert.deepEqual(single[0].samples, [[cpu.points[1]], []]);
+  assert.deepEqual(single[1].samples, [[], []]);
+  assert.equal(single[0].elapsed, 990);
+  assert.equal(rows.find(r => r.job.id === 4).execution, null);
+});

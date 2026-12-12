@@ -12,7 +12,7 @@
   <a class="skip" href="#workspace">Skip to content</a>
   <header class="masthead">
     <div class="shell masthead-inner">
-      <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Buildpool <small>by Caldrin</small></span></a>
+      <a class="brand" href="#overview"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M2 9q4 -4 9 0t10 0t9 0M2 16q4 -4 9 0t10 0t9 0M2 23q4 -4 9 0t10 0t9 0"/></svg><span>Buildpool <small>by Caldrin</small></span></a>
       <nav class="nav" aria-label="Views">
         <a href="#overview" data-page="overview" aria-current="page">Overview</a>
         <a href="#workers" data-page="workers">Workers</a>
@@ -35,8 +35,29 @@
     </div>
     <p id="coverage" class="coverage" hidden></p>
 
+    <div class="pool-banner">
+      <div class="water" aria-hidden="true">
+        <i class="lane"></i><i class="lane"></i><i class="lane"></i>
+        <i class="ladder"></i><i class="float"></i><i class="glints">✦</i>
+      </div>
+      <div class="pool-copy">
+        <p class="pool-tag" id="pool-tag"></p>
+        <p class="pool-head" id="pool-head"></p>
+        <p id="pool-sub"></p>
+        <a id="pool-link" href="#jobs">Explore jobs →</a>
+      </div>
+    </div>
+
     <section data-view="overview" aria-labelledby="page-title">
       <div class="overview-grid">
+        <section class="panel">
+          <div class="panel-head"><h2>Workers</h2><a class="panel-link" href="#workers">View all ↗</a></div>
+          <div id="worker-preview"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Queue</h2><a class="panel-link" href="#jobs">Jobs ↗</a></div>
+          <div id="queue-preview"></div>
+        </section>
         <section class="panel fleet-panel" aria-labelledby="fleet-heading">
           <div class="panel-head"><h2 id="fleet-heading">Worker capacity</h2><a class="panel-link" href="#workers">Workers <span aria-hidden="true">→</span></a></div>
           <div class="fleet-summary">
@@ -86,6 +107,18 @@
     </section>
 
     <section data-view="jobs" aria-labelledby="page-title" hidden>
+      <section class="panel job-means">
+        <div class="panel-head">
+          <h2>Average time by phase</h2>
+          <label class="scope">Operation <select id="operation"><option value="">All jobs</option></select></label>
+        </div>
+        <div id="phase-summary"></div>
+      </section>
+      <section class="panel recent-panel" aria-labelledby="recent-jobs-heading">
+        <div class="panel-head"><h2 id="recent-jobs-heading">Recent jobs</h2><span class="small-label" id="recent-job-coverage"></span></div>
+        <div id="recent-jobs"></div>
+        <p class="panel-note">CPU and RAM show sampled worker peaks during the run, including other work. A dash means no measurement.</p>
+      </section>
       <section class="panel job-panel" aria-labelledby="jobs-today-heading">
         <div class="panel-head"><h2 id="jobs-today-heading">Jobs today</h2><span class="small-label">Final outcomes</span></div>
         <div class="job-summary" id="jobs-summary"></div>
@@ -95,10 +128,6 @@
         </figure>
         <div class="job-legend" aria-label="Chart legend"><span class="legend-key success">Succeeded</span><span class="legend-key failed">Failed or interrupted</span><span class="legend-key cancelled">Canceled</span></div>
         <details class="chart-data"><summary>Hourly counts</summary><div id="hourly-counts"></div></details>
-      </section>
-      <section class="panel recent-panel" aria-labelledby="recent-jobs-heading">
-        <div class="panel-head"><h2 id="recent-jobs-heading">Recent jobs</h2><span class="small-label" id="recent-job-coverage"></span></div>
-        <div id="recent-jobs"></div>
       </section>
     </section>
     <p class="announcer" id="status-announcement" role="status"></p>

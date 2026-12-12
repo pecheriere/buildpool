@@ -35,6 +35,7 @@ STATIC_FILES = {
     "/static/console.css": ("console.css", "text/css; charset=utf-8"),
     "/static/console.js": ("console.js", "text/javascript; charset=utf-8"),
     "/static/observations.js": ("observations.js", "text/javascript; charset=utf-8"),
+    "/static/jobs.js": ("jobs.js", "text/javascript; charset=utf-8"),
     "/static/charts.js": ("charts.js", "text/javascript; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }

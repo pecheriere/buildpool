@@ -44,3 +44,37 @@ On the Mac, the observing controller can sample an already-running local Colima 
 ## Test the gateway
 
 The gateway tests use loopback HTTP, including failed controller reads, redirect handling, and unsupported request methods. Run them from this directory with `python3 -m unittest -v`.
+
+## Lido views
+
+Overview links current worker leases and waiting jobs to Workers and Jobs.
+The Workers page shows slot occupancy, worker state, prices and host resource
+samples. A lease is separate from engine readiness. The console has no write
+actions.
+
+Jobs retains the full day outcome chart. The banner and phase summary use the
+latest 25 jobs per included controller in the selected day, including open
+jobs. Filter by a fixed operation category to compare similar runs. The
+observer does not send command arguments, environment, source paths or logs.
+The duration summary uses finished jobs. First wait is submission to first
+start when available. An open job's elapsed time ends at the last observation.
+
+Expand a row to inspect the most recent 16 recorded attempts. The execution
+column sums observed execution requests across those attempts. Each phase
+average uses only attempts of finished jobs with that measurement. The bar
+shows the share of measured attempt time. The slider walks accumulated
+durations, not traced timestamps. Connection time is split out of queue time
+when known. EC2 startup and connection substeps can overlap admission. Other
+is the remainder of the attempt. A missing measurement is never treated as
+zero. Older controllers still show submission, start and finish times.
+
+Worker CPU and RAM are the highest displayed worker samples between job start
+and finish (or observation for an open job). They include other workloads
+and can miss short peaks. Jobs with known retries omit these samples. True
+per-job resource usage requires separate instrumentation.
+
+Git blob hit rate divides total hits by total lookups. Avoided downloads
+count the raw payload size of distinct blobs already cached per Git object
+transfer. Byte totals include only attempts reporting those counters.
+The source mirror flag describes how source was imported. Forced execution
+means command replay was disabled. Neither indicates an engine cache hit.
